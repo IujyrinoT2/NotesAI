@@ -1,0 +1,43 @@
+[project]
+name = "notesai"
+version = "0.1.0"
+description = "Local meeting transcription with speaker attribution, for LLM-readable notes"
+requires-python = ">=3.15"
+dependencies = [
+    "numpy==2.5.4",
+    "pywhispercpp==1.5.1",
+    "scipy==1.18.1",
+    "sherpa-onnx==2.0.1",
+    "soundfile==0.14.0",
+]
+
+[project.optional-dependencies]
+bench = ["pyannote.metrics==4.2.0"]
+dev = ["ruff==0.14.6", "mypy==1.18.2"]
+
+[project.scripts]
+notesai = "notesai.cli:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["notesai*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "RUF"]
+
+[tool.mypy]
+python_version = "3.15"
+python_executable = ".venv/bin/python"
+strict = true
+files = ["notesai"]
+
+[[tool.mypy.overrides]]
+module = ["sherpa_onnx", "pywhispercpp.*", "soundfile"]
+ignore_missing_imports = true

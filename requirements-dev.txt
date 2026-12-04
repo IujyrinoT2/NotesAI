@@ -1,0 +1,7 @@
+numpy==2.5.4
+pywhispercpp==1.5.1
+scipy==1.18.1
+sherpa-onnx==2.0.1
+soundfile==0.14.0
+mypy==1.18.2
+ruff==0.14.6

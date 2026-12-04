@@ -1,0 +1,97 @@
+# NotesAI configuration. Paths are absolute so the CLI works from any cwd.
+
+[paths]
+models = "/mnt/hashdedeul/notesai/models"
+notes = "Notes"
+
+[capture]
+rate = 16000
+# Empty means "follow the PulseAudio/PipeWire default sink and default source".
+sink = ""
+source = ""
+# Live blocks: cut at a silence of block_min_silence_s once block_target_s of
+# audio is in the bag, and force a cut at block_max_s. Blocks with less than
+# min_speech_ratio speech skip transcription entirely.
+block_target_s = 12.0
+block_max_s = 30.0
+block_min_silence_s = 0.6
+block_flush_min_s = 1.5
+min_speech_ratio = 0.15
+# Refined pass: speech regions only. Gaps shorter than region_merge_s stay inside
+# a region, region_pad_s pads each edge, and a region never exceeds block_max_s.
+region_merge_s = 1.0
+region_pad_s = 0.25
+
+[asr]
+# Measured on this machine (16 threads, CPU, AVX2):
+#   turbo fp16   2.54x realtime
+#   large-v3 q5_0 0.87x realtime
+#   large-v3 fp16 0.43x realtime  -> only used when the GPU is free
+live_model = "ggml-large-v3-turbo.bin"
+final_model = "ggml-large-v3-q5_0.bin"
+gpu_final_model = "ggml-large-v3.bin"
+gpu_min_free_vram_gb = 4.0
+# Command for the GPU path. Empty means "whichever whisper.cpp command is in PATH"
+# (whisper-cli, whisper, main, whisper-cpp), so a ROCm build lights up on its own.
+# A ROCm build needs the ROCm dev packages (hipify-perl, rocblas-devel, hipblas-devel)
+# and: cmake -B build -DGPU_RUNTIME=HIP -DGGML_HIP=ON && cmake --build build -j
+# The Fedora RPM Fusion whisper-cpp package is CPU-only, so it will not speed anything up.
+gpu_command = ""
+threads = 16
+# Empty string keeps whisper.cpp's own default auto-detect path.
+# detect_language=True is never used: it produced zero segments in testing.
+# One colleague code-switches English and Romanian, sometimes mid-sentence. Language
+# is never forced: Whisper locks onto a language per encoder window, so a mixed
+# passage comes out in whichever language it locked onto and each turn records it.
+# Turn the detection probability below this and the turn is flagged lang-uncertain.
+language_flag_below = 0.8
+language = ""
+# Refuse to start when the machine has less than this much RAM available:
+# whisper large-v3-turbo plus the ONNX speaker models need roughly 2.5 GB.
+min_free_ram_gb = 8.0
+# Warn once if the live process grows past this RSS.
+max_live_rss_gb = 8.0
+
+[diarization]
+backend = "sherpa"
+segmentation_model = "diar/sherpa-onnx-pyannote-segmentation-3-0/model.onnx"
+embedding_model = "diar/3dspeaker_speech_eres2net_sv_en_voxceleb_16k.onnx"
+cluster_threshold = 0.5
+num_clusters = -1
+min_duration_on = 0.3
+min_duration_off = 0.5
+threads = 4
+vad_model = "diar/silero_vad.onnx"
+
+[speakers]
+# Measured with eres2net-en on sherpa fixtures: intra-speaker mean 0.67-0.80,
+# inter-speaker mean 0.07-0.43. 0.55 sits above the worst measured inter value.
+match_threshold = 0.55
+cluster_threshold = 0.45
+min_enroll_seconds = 3.0
+# A sample is only averaged into a named print if it looks like the voice already
+# on file. Measured eres2net ranges: intra-speaker 0.67-0.80, inter-speaker 0.07-0.43.
+# Without this floor, unrelated vectors averaged `you` into a mush with cosine ~0.05
+# against its own channel.
+merge_floor = 0.35
+
+[channels.mic]
+owner = "you"
+verify = true
+
+[channels.monitor]
+owner = ""
+verify = false
+
+[echo]
+dedupe = true
+min_sim = 0.70
+window_s = 2.0
+# A mic turn whose text matches a monitor turn inside window_s is headset leakage.
+text_similarity = 0.82
+
+[hallucination]
+entropy_thold = 2.4
+logprob_thold = -1.0
+no_speech_thold = 0.6
+flag_below = 0.45
