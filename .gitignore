@@ -10,9 +10,4 @@ models/
 data/
 
 # captured audio and speaker embeddings are never committed
-Notes/audio/
-Notes/.probe/
-Notes/.state/
-Notes/voiceprints/
-Notes/*.draft.md
-Notes/*.draft.jsonl
+Notes/

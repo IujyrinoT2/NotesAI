@@ -92,6 +92,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stop", help="stop capture and keep the draft transcript")
     refine = sub.add_parser("refine", help="run the refined pass on a saved session")
     refine.add_argument("--session", default=None, help="session id (default: latest)")
+    backend_flag = refine.add_mutually_exclusive_group()
+    backend_flag.add_argument(
+        "--gpu",
+        action="store_true",
+        help="force the ROCm whisper.cpp path, failing if the card is not free enough",
+    )
+    backend_flag.add_argument(
+        "--cpu", action="store_true", help="force the CPU path and leave the GPU free"
+    )
     refine.add_argument(
         "--ignore-memory",
         action="store_true",
@@ -384,7 +393,12 @@ def cmd_stop(cfg: Config, cancelled: bool = False) -> int:
     return 0
 
 
-def cmd_refine(cfg: Config, session_id: str | None, ignore_memory: bool = False) -> int:
+def cmd_refine(
+    cfg: Config,
+    session_id: str | None,
+    ignore_memory: bool = False,
+    backend_force: str | None = None,
+) -> int:
     """Run the expensive pass on a saved session, whenever the machine is free."""
     # This pass is background work, so it runs at a lower scheduling priority
     # than the desktop and whatever else is using the machine.
@@ -411,7 +425,7 @@ def cmd_refine(cfg: Config, session_id: str | None, ignore_memory: bool = False)
         return 1
     store = open_store(cfg)
     try:
-        report = finalize(cfg, paths, journal, store)
+        report = finalize(cfg, paths, journal, store, backend_force)
     except Exception as exc:
         print(f"refined pass failed: {exc}")
         store.close()
@@ -668,7 +682,11 @@ def cmd_purge(cfg: Config, args: argparse.Namespace) -> int:
         return 1
     size = sum(path.stat().st_size for path in paths.audio_dir.glob("*.pcm"))
     if not args.yes:
-        answer = input(f"delete {paths.audio_dir} ({size / 1e9:.2f} GB)? [y/N] ")
+        try:
+            answer = input(f"delete {paths.audio_dir} ({size / 1e9:.2f} GB)? [y/N] ")
+        except EOFError:
+            # No terminal to answer with: nothing is deleted unless --yes was given.
+            answer = ""
         if answer.strip().lower() not in {"y", "yes"}:
             print("kept")
             return 0
@@ -731,7 +749,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "stop":
         return cmd_stop(cfg)
     if args.command == "refine":
-        return cmd_refine(cfg, args.session, args.ignore_memory)
+        return cmd_refine(
+            cfg,
+            args.session,
+            args.ignore_memory,
+            "gpu" if args.gpu else "cpu" if args.cpu else None,
+        )
     if args.command == "cancel":
         return cmd_stop(cfg, cancelled=True)
     if args.command == "resume":

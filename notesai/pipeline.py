@@ -427,6 +427,7 @@ def finalize(
     paths: SessionPaths,
     journal: Journal,
     store: VoiceprintStore,
+    backend_force: str | None = None,
 ) -> FinalReport:
     """Re-transcribe and re-attribute the whole session with the final model."""
     mic, monitor = load_channels(paths.audio_dir)
@@ -434,7 +435,7 @@ def finalize(
     reconcile_chunks(journal, paths.audio_dir, rate)
     clock = WallClock(journal, rate)
     diarizer = SherpaDiarizer(cfg)
-    backend, choice = make_backend(cfg, "final")
+    backend, choice = make_backend(cfg, "final", backend_force)
 
     diar_segments = diarizer.diarize(monitor, rate)
     cluster_labels = _cluster_labels(cfg, diarizer, store, monitor, diar_segments)
@@ -451,26 +452,38 @@ def finalize(
     )
     journal.save(paths.journal)
 
+    mic_regions = _transcribe_regions(cfg, backend, mic_blocks, rate, "mic")
+    monitor_regions = _transcribe_regions(cfg, backend, monitor_blocks, rate, "monitor")
+    languages = session_languages(cfg, (mic_regions, monitor_regions))
+    retried = 0
+    if languages:
+        retried += retry_foreign_regions(cfg, backend, mic_regions, rate, "mic", languages)
+        retried += retry_foreign_regions(cfg, backend, monitor_regions, rate, "monitor", languages)
+    if retried:
+        journal.add_log(
+            f"language retry: {retried} short region(s) answered in a language this session "
+            f"does not speak ({', '.join(languages[:MAX_RETRY_LANGUAGES])})"
+        )
+        journal.save(paths.journal)
+
     scored: list[ScoredTurn] = []
     scored.extend(
-        _channel_turns(
-            cfg, store, diarizer.embedder, backend, mic, mic_blocks, rate, "mic", clock, None
-        )
+        _channel_turns(cfg, store, diarizer.embedder, mic, mic_regions, rate, "mic", clock, None)
     )
     scored.extend(
         _channel_turns(
             cfg,
             store,
             diarizer.embedder,
-            backend,
             monitor,
-            monitor_blocks,
+            monitor_regions,
             rate,
             "monitor",
             clock,
             diar_segments,
         )
     )
+
     for item in scored:
         if item.turn.speaker in cluster_labels:
             item.turn.speaker = cluster_labels[item.turn.speaker]
@@ -567,13 +580,156 @@ def _speech_blocks(cfg: Config, audio: np.ndarray, rate: int) -> list[Block]:
     ]
 
 
+@dataclass
+class Region:
+    """One transcribed speech region of one channel, and what the pass decided about it."""
+
+    block: Block
+    segments: list[Segment]
+    forced_language: str | None = None
+
+
+def _transcribe_regions(
+    cfg: Config, backend: TranscriptBackend, blocks: list[Block], rate: int, channel: str
+) -> list[Region]:
+    """Transcribe every region of one channel before any of it is attributed.
+
+    Transcription is its own phase because the language retry below re-runs regions,
+    and a re-run must not feed the same clip into the voiceprint harvest twice.
+    """
+    regions: list[Region] = []
+    total = len(blocks)
+    speech_total = sum(block.seconds for block in blocks)
+    speech_done = 0.0
+    started = time.monotonic()
+    for done, block in enumerate(blocks, start=1):
+        regions.append(Region(block=block, segments=backend.transcribe(block.audio, rate)))
+        speech_done += block.seconds
+        elapsed = time.monotonic() - started
+        rate_s_per_s = elapsed / max(speech_done, 1.0)
+        left = (speech_total - speech_done) * rate_s_per_s
+        print(
+            f"progress {channel}: region {done}/{total}, {speech_done:.0f}/"
+            f"{speech_total:.0f} s of speech, ~{left:.0f} s left",
+            flush=True,
+        )
+    return regions
+
+
+def session_languages(cfg: Config, channels: tuple[list[Region], ...]) -> list[str]:
+    """The languages this session actually speaks, ranked by transcribed seconds.
+
+    Measured on probe1 (fp16 large-v3): ro 415 s, en 366 s, es 2 s. Short turns that
+    mix Romanian and English ("Da, se trimite at some point") auto-detect below
+    `asr.language_flag_below` all the time, and 59 of them were right: a code-switch
+    is not a misdetection. A language that holds no share of the session at all is the
+    mistake worth correcting.
+    """
+    seconds: dict[str, float] = {}
+    for regions in channels:
+        for region in regions:
+            for segment in region.segments:
+                seconds[segment.language] = seconds.get(segment.language, 0.0) + max(
+                    segment.t1 - segment.t0, 0.0
+                )
+    total = sum(seconds.values())
+    if total <= 0.0:
+        return []
+    floor = cfg.asr.language_min_share * total
+    return [
+        language
+        for language, held in sorted(seconds.items(), key=lambda item: item[1], reverse=True)
+        if held >= floor
+    ]
+
+
+MAX_RETRY_LANGUAGES = 3
+
+
+def retry_foreign_regions(
+    cfg: Config,
+    backend: TranscriptBackend,
+    regions: list[Region],
+    rate: int,
+    channel: str,
+    languages: list[str],
+) -> int:
+    """Re-transcribe short regions that answered in a language this session never speaks.
+
+    Measured on probe1: a 1.8 s mic clip came out as Spanish ("Estándar de aquí es..."
+    where the q5_0 CPU pass wrote "standard I guess") while 59 short regions detected as
+    Romanian or English were genuine code-switching. Only the foreign one is retried. A
+    region that short cannot pick a language by itself, so every language the session
+    does speak is tried and the transcription the model was most confident about wins.
+    A short region landing in a language the meeting otherwise never uses is far more
+    likely a bad guess than a guest speaking it; if the meeting really uses that
+    language it clears `asr.language_min_share` and is left alone.
+    """
+    if cfg.asr.language_retry_max_s <= 0.0 or not languages:
+        return 0
+    candidates = languages[:MAX_RETRY_LANGUAGES]
+    retried = 0
+    for region in regions:
+        if not region_language_is_foreign(cfg, region, languages):
+            continue
+        best: list[Segment] = []
+        for language in candidates:
+            fresh = backend.transcribe(region.block.audio, rate, language=language)
+            if fresh and _mean_confidence(fresh) > _mean_confidence(best):
+                best = fresh
+        if not best:
+            continue
+        region.segments = best
+        region.forced_language = best[0].language
+        retried += 1
+    if retried:
+        print(
+            f"progress {channel}: retried {retried} region(s) under "
+            f"{cfg.asr.language_retry_max_s:.1f} s that answered in a language this "
+            f"session does not speak ({', '.join(candidates)})",
+            flush=True,
+        )
+    return retried
+
+
+def _mean_confidence(segments: list[Segment]) -> float:
+    """Average segment confidence, 0 for nothing transcribed."""
+    if not segments:
+        return 0.0
+    return sum(segment.confidence for segment in segments) / len(segments)
+
+
+def region_language_is_foreign(cfg: Config, region: Region, languages: list[str]) -> bool:
+    """Whether every segment of this region landed outside the languages the session speaks."""
+    if region.block.seconds >= cfg.asr.language_retry_max_s:
+        return False
+    if not region.segments:
+        return False
+    return all(segment.language not in languages for segment in region.segments)
+
+
+def language_flags(cfg: Config, segment: Segment, forced_language: str | None) -> list[str]:
+    """What the region's language decision is worth as a flag.
+
+    A retried region has no detection probability left to judge, so it carries
+    `lang-forced` instead of `lang-uncertain`: the language was chosen for it.
+    """
+    if forced_language is not None:
+        return ["lang-forced"]
+    if (
+        segment.language_probability is not None
+        and segment.language_probability < cfg.asr.language_flag_below
+    ):
+        return ["lang-uncertain"]
+    return []
+
+
 def _channel_turns(
     cfg: Config,
     store: VoiceprintStore,
     embedder: SpeakerEmbedder,
-    backend: TranscriptBackend,
     audio: np.ndarray,
-    blocks: list[Block],
+    regions: list[Region],
     rate: int,
     channel: str,
     clock: WallClock,
@@ -581,14 +737,10 @@ def _channel_turns(
 ) -> list[ScoredTurn]:
     scored: list[ScoredTurn] = []
     stamp = now_iso()
-    total = len(blocks)
-    speech_total = sum(block.seconds for block in blocks)
-    speech_done = 0.0
-    started = time.monotonic()
 
-    for done, block in enumerate(blocks, start=1):
-        base = block.origin / rate
-        for segment in backend.transcribe(block.audio, rate):
+    for region in regions:
+        base = region.block.origin / rate
+        for segment in region.segments:
             start = base + segment.t0
             end = base + segment.t1
             chunk = audio[int(start * rate) : int(end * rate)]
@@ -609,11 +761,8 @@ def _channel_turns(
             confidence = segment.confidence
             if confidence < cfg.hallucination.flag_below:
                 flags.append("low-confidence")
-            if (
-                segment.language_probability is not None
-                and segment.language_probability < cfg.asr.language_flag_below
-            ):
-                flags.append("lang-uncertain")
+            flags.extend(language_flags(cfg, segment, region.forced_language))
+
             scored.append(
                 ScoredTurn(
                     turn=Turn(
@@ -632,15 +781,6 @@ def _channel_turns(
                 )
             )
 
-        speech_done += block.seconds
-        elapsed = time.monotonic() - started
-        rate_s_per_s = elapsed / max(speech_done, 1.0)
-        left = (speech_total - speech_done) * rate_s_per_s
-        print(
-            f"progress {channel}: region {done}/{total}, {speech_done:.0f}/"
-            f"{speech_total:.0f} s of speech, ~{left:.0f} s left",
-            flush=True,
-        )
     return scored
 
 

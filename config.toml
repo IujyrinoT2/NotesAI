@@ -30,12 +30,16 @@ region_pad_s = 0.25
 live_model = "ggml-large-v3-turbo.bin"
 final_model = "ggml-large-v3-q5_0.bin"
 gpu_final_model = "ggml-large-v3.bin"
-gpu_min_free_vram_gb = 4.0
+# large-v3 fp16 needs ~10 GB. strata-host routinely holds ~22 GB of this card's
+# 25.75 GB, so the refined pass only claims the GPU when that workload is stopped.
+gpu_min_free_vram_gb = 12.0
 # Command for the GPU path. Empty means "whichever whisper.cpp command is in PATH"
 # (whisper-cli, whisper, main, whisper-cpp), so a ROCm build lights up on its own.
-# A ROCm build needs the ROCm dev packages (hipify-perl, rocblas-devel, hipblas-devel)
-# and: cmake -B build -DGPU_RUNTIME=HIP -DGGML_HIP=ON && cmake --build build -j
-# The Fedora RPM Fusion whisper-cpp package is CPU-only, so it will not speed anything up.
+# A ROCm build needs hipcc plus rocblas-devel and hipblas-devel; whisper.cpp v1.9.6
+# compiles its HIP kernels with no hipify step:
+#   cmake -B build -DGGML_HIP=ON -DAMDGPU_TARGETS=gfx1100 -DCMAKE_BUILD_TYPE=Release
+#   cmake --build build -j   (build/bin/whisper-cli, then link it into ~/.local/bin)
+# Fedora's whisper-cpp 1.8.3 is ROCm-linked but ships only libwhisper.so, no CLI.
 gpu_command = ""
 threads = 16
 # Empty string keeps whisper.cpp's own default auto-detect path.
@@ -45,6 +49,16 @@ threads = 16
 # passage comes out in whichever language it locked onto and each turn records it.
 # Turn the detection probability below this and the turn is flagged lang-uncertain.
 language_flag_below = 0.8
+# A region shorter than this that auto-detect answered in a language this
+# meeting never speaks is re-transcribed in the languages it does speak, keeping the
+# most confident result. A two-second clip is not enough for auto-detect: it turned
+# "standard I guess" into
+# "Estándar de aquí es...". Set 0 to keep whatever auto-detect decided.
+language_retry_max_s = 5.0
+# A language must hold at least this share of the session's transcribed seconds to
+# count as one of the languages this meeting speaks. In probe1 that kept ro (415 s)
+# and en (366 s) and threw out es (2 s), which is the mistake worth correcting.
+language_min_share = 0.05
 language = ""
 # Refuse to start when the machine has less than this much RAM available:
 # whisper large-v3-turbo plus the ONNX speaker models need roughly 2.5 GB.

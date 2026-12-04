@@ -12,7 +12,7 @@ import tempfile
 import time
 import wave
 from collections.abc import Callable, Generator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -25,6 +25,8 @@ BYTES_PER_GB = 1024**3
 # whisper.cpp reports segment times in hundredths of a second. Measured on a
 # 262.679 s file: the last segment t1 was 26230.
 CENTISECOND = 0.01
+# whisper.cpp JSON output names its offsets in milliseconds.
+MILLISECOND = 0.001
 
 
 class AsrError(RuntimeError):
@@ -43,11 +45,14 @@ class Segment:
 
 
 class TranscriptBackend(Protocol):
+    # `language` overrides auto-detect for one call: the refined pass re-runs a short
+    # region in the session's dominant language when detection was uncertain.
     def transcribe(
         self,
         samples: np.ndarray,
         sample_rate: int,
         abort: Callable[[], bool] | None = None,
+        language: str | None = None,
     ) -> list[Segment]: ...
 
     def backend_info(self) -> str: ...
@@ -59,6 +64,31 @@ class BackendChoice:
     model: str
     reason: str
     threads: int
+
+
+def parse_vram_report(report: str) -> int | None:
+    """Free VRAM read out of `rocm-smi --showmeminfo vram` text.
+
+    ROCm 7.2 reports each GPU as `Total Memory` and `Total Used Memory`, so free
+    has to be the difference. Older builds reported `Total Available Memory`
+    directly. A report naming neither is not a measurement.
+    """
+    whole: list[int] = []
+    in_use: list[int] = []
+    available: list[int] = []
+    for line in report.splitlines():
+        for field, bucket in (
+            ("Total Available Memory", available),
+            ("Total Used Memory", in_use),
+            ("Total Memory", whole),
+        ):
+            match = re.search(rf"VRAM {field} \(B\):\s*(\d+)", line)
+            if match:
+                bucket.append(int(match.group(1)))
+                break
+    free = sum(available) if available else sum(whole) - sum(in_use)
+
+    return free if free > 0 else None
 
 
 def free_vram_bytes() -> int | None:
@@ -76,12 +106,8 @@ def free_vram_bytes() -> int | None:
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return None
-    total = 0
-    for line in completed.stdout.splitlines():
-        match = re.match(r"\s*VRAM Total Available Memory \(B\):\s*(\d+)", line)
-        if match:
-            total += int(match.group(1))
-    return total if total > 0 else None
+
+    return parse_vram_report(completed.stdout)
 
 
 GPU_COMMANDS = ("whisper-cli", "whisper", "main", "whisper-cpp")
@@ -103,7 +129,20 @@ def find_gpu_command(configured: str) -> str | None:
     return None
 
 
-def choose_backend(cfg: Config, stage: str) -> BackendChoice:
+def gpu_refusal_reason(cfg: Config, executable: str | None, available: int | None) -> str:
+    """Why the refined pass cannot use the GPU right now."""
+    if executable is None:
+        names = ", ".join(GPU_COMMANDS)
+        return f"no ROCm whisper.cpp command installed (tried: {names})"
+    if available is None:
+        return "free VRAM could not be read (is rocm-smi installed?)"
+    return (
+        f"only {available / BYTES_PER_GB:.1f} GB VRAM free, "
+        f"need {cfg.asr.gpu_min_free_vram_gb:.1f} GB"
+    )
+
+
+def choose_backend(cfg: Config, stage: str, force: str | None = None) -> BackendChoice:
     """Pick a backend for 'live' or 'final'.
 
     The GPU path only runs when a ROCm whisper.cpp command is installed and
@@ -114,25 +153,25 @@ def choose_backend(cfg: Config, stage: str) -> BackendChoice:
         executable = find_gpu_command(cfg.asr.gpu_command)
         available = free_vram_bytes()
         needed = int(cfg.asr.gpu_min_free_vram_gb * BYTES_PER_GB)
-        if executable is not None and available is not None and available >= needed:
+        if executable is None or available is None or available < needed or force == "cpu":
+            if force == "gpu":
+                raise AsrError(
+                    f"--gpu requested but {gpu_refusal_reason(cfg, executable, available)}"
+                )
+            if force == "cpu":
+                reason = "--cpu requested: the GPU stays free for other work"
+            else:
+                reason = f"GPU path skipped: {gpu_refusal_reason(cfg, executable, available)}"
             return BackendChoice(
-                kind="hip-cli",
-                model=cfg.asr.gpu_final_model or cfg.asr.final_model,
-                reason=f"{executable} present, {available / BYTES_PER_GB:.1f} GB VRAM free",
-                threads=cfg.asr.threads,
+                kind="cpu", model=cpu_model, reason=reason, threads=cfg.asr.threads
             )
-        if executable is None:
-            names = ", ".join(GPU_COMMANDS)
-            detail = f"no ROCm whisper.cpp command installed (tried: {names})"
-        else:
-            free_gb = 0.0 if available is None else available / BYTES_PER_GB
-            detail = f"only {free_gb:.1f} GB VRAM free, need {cfg.asr.gpu_min_free_vram_gb:.1f} GB"
         return BackendChoice(
-            kind="cpu",
-            model=cpu_model,
-            reason=f"GPU path skipped: {detail}",
+            kind="hip-cli",
+            model=cfg.asr.gpu_final_model or cfg.asr.final_model,
+            reason=f"{executable} present, {available / BYTES_PER_GB:.1f} GB VRAM free",
             threads=cfg.asr.threads,
         )
+
     return BackendChoice(
         kind="cpu",
         model=cpu_model,
@@ -141,8 +180,10 @@ def choose_backend(cfg: Config, stage: str) -> BackendChoice:
     )
 
 
-def make_backend(cfg: Config, stage: str) -> tuple[TranscriptBackend, BackendChoice]:
-    choice = choose_backend(cfg, stage)
+def make_backend(
+    cfg: Config, stage: str, force: str | None = None
+) -> tuple[TranscriptBackend, BackendChoice]:
+    choice = choose_backend(cfg, stage, force)
     if choice.kind == "hip-cli":
         return HipWhisperCli(cfg, choice), choice
     return CpuWhisper(cfg, choice), choice
@@ -238,6 +279,7 @@ class CpuWhisper:
         samples: np.ndarray,
         sample_rate: int,
         abort: Callable[[], bool] | None = None,
+        language: str | None = None,
     ) -> list[Segment]:
         if samples.size == 0:
             return []
@@ -249,8 +291,13 @@ class CpuWhisper:
                 print_progress=False,
                 extract_probability=True,
                 abort_callback=None if abort is None else lambda: bool(abort()),
+                language=language or self.language,
             )
-        language, language_probability = self._detected_language()
+        if language is not None:
+            # Nothing was auto-detected for this region, so there is no probability to flag.
+            language_probability = None
+        else:
+            language, language_probability = self._detected_language()
         segments: list[Segment] = []
         for item in raw:
             text = str(getattr(item, "text", "")).strip()
@@ -277,6 +324,50 @@ class CpuWhisper:
         return f"cpu/{self.choice.model}"
 
 
+def whisper_cli_command(
+    executable: str,
+    model_path: str,
+    threads: int,
+    out_base: str,
+    wav_path: str,
+    language: str,
+    entropy_thold: float,
+    logprob_thold: float,
+    no_speech_thold: float,
+) -> list[str]:
+    """Command line for one whisper.cpp run on the GPU path.
+
+    `-l auto` is written out rather than omitted: whisper.cpp defaults to English, so
+    a Romanian region would otherwise be decoded as English, or reported as
+    "[Speaking in Spanish]". `-ojf` writes `<out_base>.json` including per-token
+    probabilities, which is the only confidence this build reports. The hallucination
+    thresholds are passed explicitly because their values live in config.toml and
+    whisper.cpp would otherwise use its own defaults; `-sns` matches the CPU backend,
+    which sets suppress_nst.
+    """
+    return [
+        executable,
+        "-m",
+        model_path,
+        "-t",
+        str(threads),
+        "-ojf",
+        "-of",
+        out_base,
+        "-l",
+        language or "auto",
+        "-et",
+        str(entropy_thold),
+        "-lpt",
+        str(logprob_thold),
+        "-nth",
+        str(no_speech_thold),
+        "-sns",
+        "-f",
+        wav_path,
+    ]
+
+
 class HipWhisperCli:
     """Subprocess wrapper for a whisper.cpp build that carries the HIP backend."""
 
@@ -294,6 +385,7 @@ class HipWhisperCli:
         samples: np.ndarray,
         sample_rate: int,
         abort: Callable[[], bool] | None = None,
+        language: str | None = None,
     ) -> list[Segment]:
         # One subprocess per call: the GPU path is only used for the final pass,
         # which runs in the foreground, so a whole-run abort is enough.
@@ -305,31 +397,33 @@ class HipWhisperCli:
         if not model_path.exists():
             raise AsrError(f"model not found: {model_path}")
         wav_path = _write_temp_wav(samples, sample_rate)
-        command = [
+        out_base = wav_path + ".out"
+        command = whisper_cli_command(
             self.executable,
-            "-m",
             str(model_path),
-            "-t",
-            str(self.choice.threads),
-            "--pure",
-            "-oj",
-            "-f",
+            self.choice.threads,
+            out_base,
             wav_path,
-        ]
-        if self.cfg.asr.language:
-            command += ["-l", self.cfg.asr.language]
+            language if language is not None else self.cfg.asr.language,
+            self.cfg.hallucination.entropy_thold,
+            self.cfg.hallucination.logprob_thold,
+            self.cfg.hallucination.no_speech_thold,
+        )
+
         try:
             completed = subprocess.run(
                 command,
                 check=True,
                 capture_output=True,
+                text=True,
                 timeout=4 * 3600,
             )
+            payload = _read_whisper_output(out_base, completed)
         finally:
             Path(wav_path).unlink(missing_ok=True)
-        return parse_whisper_json(
-            completed.stdout.decode("utf-8", errors="replace"), samples.size / sample_rate
-        )
+            Path(out_base + ".json").unlink(missing_ok=True)
+        segments = parse_whisper_json(payload, samples.size / sample_rate)
+        return fill_language_probability(segments, completed.stderr)
 
     def backend_info(self) -> str:
         return f"hip/{self.choice.model}"
@@ -381,6 +475,67 @@ def _time_scale(values: list[float], duration_s: float | None) -> float:
     return 0.001
 
 
+def _read_whisper_output(out_base: str, completed: subprocess.CompletedProcess[str]) -> str:
+    """Whisper's JSON, wherever this version of the tool decided to put it.
+
+    1.9 writes `-oj` / `-ojf` output into `<-of name>.json`; older builds printed the
+    same JSON on stdout. `--pure` suppresses both, so it is not passed at all.
+    """
+    written = Path(out_base + ".json")
+    if written.exists():
+        return written.read_text(encoding="utf-8", errors="replace")
+    printed = completed.stdout.strip()
+    if printed:
+        return printed
+    lines = completed.stderr.strip().splitlines()
+    raise AsrError(
+        "whisper command produced no JSON output: " + (lines[-1] if lines else "no output")
+    )
+
+
+def _row_confidence(entry: dict[str, object]) -> float | None:
+    """Confidence for one segment, from whichever field this Whisper build reports.
+
+    Older command-line output carries `avg_logprob`. The 1.9 JSON file has no logprob
+    at all, only per-token probabilities, so their mean stands in for it.
+    """
+    logprob = _number(entry.get("avg_logprob"))
+    if logprob is None:
+        logprob = _number(entry.get("avglogprob"))
+    if logprob is not None:
+        return round(float(np.exp(logprob)), 4)
+    tokens = entry.get("tokens")
+    if not isinstance(tokens, list):
+        return None
+    probabilities: list[float] = []
+    for token in tokens:
+        if not isinstance(token, dict):
+            continue
+        if str(token.get("text", "")).startswith("[_BEG"):
+            continue  # the begin token is always reported as certain
+        value = _number(token.get("p"))
+        if value is not None:
+            probabilities.append(value)
+    if not probabilities:
+        return None
+    return round(sum(probabilities) / len(probabilities), 4)
+
+
+def fill_language_probability(segments: list[Segment], log: str) -> list[Segment]:
+    """Put back the language confidence that whisper.cpp leaves out of its JSON.
+
+    The tool prints `auto-detected language: ro (p = 0.94)` on stderr but writes only
+    the language name to the output file. Without the probability the `lang-uncertain`
+    flag can never fire on the GPU path, so it is read back off the log.
+    """
+    if not segments or segments[0].language_probability is not None:
+        return segments
+    _, probability = detect_language_from_log(log, "")
+    if probability is None:
+        return segments
+    return [replace(segment, language_probability=probability) for segment in segments]
+
+
 def parse_whisper_json(payload: str, duration_s: float | None = None) -> list[Segment]:
     try:
         loaded = json.loads(payload)
@@ -403,8 +558,8 @@ def parse_whisper_json(payload: str, duration_s: float | None = None) -> list[Se
     if not isinstance(rows, list):
         raise AsrError("whisper JSON has no transcription array")
 
-    raw_times: list[tuple[float, float]] = []
-    payloads: list[tuple[str, float | None, float | None]] = []
+    parsed: list[tuple[bool, float, float, str, float | None, float | None]] = []
+    reported: list[float] = []
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -412,26 +567,44 @@ def parse_whisper_json(payload: str, duration_s: float | None = None) -> list[Se
         text = str(entry.get("text", "")).strip()
         if not text:
             continue
+        no_speech = _number(entry.get("no_speech_prob"))
+        if no_speech is None:
+            no_speech = _number(entry.get("no_speechprob"))
+        confidence = _row_confidence(entry)
+        offsets = entry.get("offsets")
+        if isinstance(offsets, dict):
+            # The JSON file whisper.cpp writes names its offsets in milliseconds.
+            parsed.append(
+                (
+                    True,
+                    _number(offsets.get("from")) or 0.0,
+                    _number(offsets.get("to")) or 0.0,
+                    text,
+                    confidence,
+                    no_speech,
+                )
+            )
+            continue
         start = _number(entry.get("timestamp0"))
         if start is None:
             start = _number(entry.get("start_ts"))
         end = _number(entry.get("timestamp1"))
         if end is None:
             end = _number(entry.get("end_ts"))
-        raw_times.append((start or 0.0, end or 0.0))
-        payloads.append(
-            (text, _number(entry.get("avg_logprob")), _number(entry.get("no_speech_prob")))
-        )
+        reported.append(start or 0.0)
+        reported.append(end or 0.0)
+        parsed.append((False, start or 0.0, end or 0.0, text, confidence, no_speech))
 
-    scale = _time_scale([value for pair in raw_times for value in pair], duration_s)
+    scale = _time_scale(reported, duration_s)
     segments: list[Segment] = []
-    for (start, end), (text, logprob, no_speech) in zip(raw_times, payloads, strict=True):
+    for offset_based, start, end, text, confidence, no_speech in parsed:
+        factor = MILLISECOND if offset_based else scale
         segments.append(
             Segment(
-                t0=start * scale,
-                t1=end * scale,
+                t0=round(start * factor, 3),
+                t1=round(end * factor, 3),
                 text=text,
-                confidence=round(float(np.exp(logprob)), 4) if logprob is not None else 0.0,
+                confidence=confidence if confidence is not None else 0.0,
                 language=language,
                 language_probability=prob,
                 no_speech_prob=no_speech,

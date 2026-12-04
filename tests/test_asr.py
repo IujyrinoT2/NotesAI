@@ -5,15 +5,23 @@ import os
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from notesai.asr import (
+    BYTES_PER_GB,
     AsrError,
     capture_stderr,
+    choose_backend,
     detect_language_from_log,
+    fill_language_probability,
+    parse_vram_report,
     parse_whisper_json,
     read_log_tail,
+    whisper_cli_command,
 )
+from notesai.config import load_config
 
 
 class ParseWhisperJsonTests(unittest.TestCase):
@@ -148,6 +156,164 @@ class ReadLogTailTests(unittest.TestCase):
         tail, offset = read_log_tail(missing, 7)
         self.assertEqual(tail, "")
         self.assertEqual(offset, 7)
+
+
+class VramReportTests(unittest.TestCase):
+    """`rocm-smi` changed the field names it prints for VRAM."""
+
+    def test_rocm_7_reports_total_and_used_so_free_is_the_difference(self) -> None:
+        report = (
+            "GPU[0]\t\t: VRAM Total Memory (B): 25753026560\n"
+            "GPU[0]\t\t: VRAM Total Used Memory (B): 24761229312\n"
+        )
+        self.assertEqual(parse_vram_report(report), 25753026560 - 24761229312)
+
+    def test_an_older_build_reporting_available_directly_still_works(self) -> None:
+        report = "GPU[0]\t\t: VRAM Total Available Memory (B): 21474836480\n"
+        self.assertEqual(parse_vram_report(report), 21474836480)
+
+    def test_every_gpu_is_counted(self) -> None:
+        report = (
+            "GPU[0]\t\t: VRAM Total Memory (B): 1000000000\n"
+            "GPU[0]\t\t: VRAM Total Used Memory (B): 400000000\n"
+            "GPU[1]\t\t: VRAM Total Memory (B): 2000000000\n"
+            "GPU[1]\t\t: VRAM Total Used Memory (B): 500000000\n"
+        )
+        self.assertEqual(parse_vram_report(report), 2100000000)
+
+    def test_a_fully_occupied_card_is_not_free(self) -> None:
+        report = (
+            "GPU[0]\t\t: VRAM Total Memory (B): 100\nGPU[0]\t\t: VRAM Total Used Memory (B): 100\n"
+        )
+        self.assertIsNone(parse_vram_report(report))
+
+    def test_a_report_without_memory_lines_is_not_a_measurement(self) -> None:
+        self.assertIsNone(parse_vram_report("GPU[0]\t\t: Temperature (C): 41\n"))
+
+
+class WhisperJsonFileTests(unittest.TestCase):
+    """whisper.cpp 1.9 writes a JSON file instead of printing JSON."""
+
+    payload = (
+        '{"systeminfo": "x", "model": {}, "params": {}, '
+        '"result": {"language": "ro"}, '
+        '"transcription": [{"timestamps": {"from": "00:00:00,000", "to": "00:00:03,800"}, '
+        '"offsets": {"from": 0, "to": 3800}, "text": " Bună ziua", '
+        '"tokens": [{"text": "[_BEG_]", "p": 1}, {"text": " Bună", "p": 0.9}, '
+        '{"text": " ziua", "p": 0.7}]}]}'
+    )
+
+    def test_offsets_are_read_as_milliseconds(self) -> None:
+        segment = parse_whisper_json(self.payload, 20.0)[0]
+        self.assertEqual(segment.t0, 0.0)
+        self.assertEqual(segment.t1, 3.8)
+        self.assertEqual(segment.text, "Bună ziua")
+        self.assertEqual(segment.language, "ro")
+        self.assertIsNone(segment.language_probability)
+
+    def test_short_offsets_are_not_mistaken_for_centiseconds(self) -> None:
+        # 3800 read as centiseconds would land on 38 s inside a 20 s region.
+        segment = parse_whisper_json(self.payload, 20.0)[0]
+        self.assertLessEqual(segment.t1, 20.0)
+
+    def test_token_probabilities_become_the_confidence(self) -> None:
+        segment = parse_whisper_json(self.payload, 20.0)[0]
+        self.assertEqual(segment.confidence, 0.8)
+
+    def test_language_probability_is_recovered_from_the_stderr_log(self) -> None:
+        segments = parse_whisper_json(self.payload, 20.0)
+        filled = fill_language_probability(segments, "auto-detected language: ro (p = 0.94)\n")
+        self.assertEqual(filled[0].language_probability, 0.94)
+
+    def test_an_existing_probability_is_not_overwritten(self) -> None:
+        segments = parse_whisper_json(self.payload, 20.0)
+        known = [replace(segment, language_probability=0.99) for segment in segments]
+        filled = fill_language_probability(known, "auto-detected language: en (p = 0.20)\n")
+        self.assertEqual(filled[0].language_probability, 0.99)
+
+
+class ChooseBackendTests(unittest.TestCase):
+    """The --gpu / --cpu overrides and the VRAM guard."""
+
+    def setUp(self) -> None:
+        base = load_config()
+        # Any real binary stands in for a ROCm whisper.cpp in these tests.
+        self.cfg = replace(base, asr=replace(base.asr, gpu_command="python"))
+        # A guard low enough to be met by the fake 20 GB reading below.
+
+    def test_gpu_is_chosen_when_enough_vram_is_free(self) -> None:
+        with patch("notesai.asr.free_vram_bytes", return_value=20 * BYTES_PER_GB):
+            choice = choose_backend(self.cfg, "final")
+        self.assertEqual(choice.kind, "hip-cli")
+        self.assertEqual(choice.model, self.cfg.asr.gpu_final_model)
+
+    def test_cpu_is_chosen_when_the_card_is_busy(self) -> None:
+        with patch("notesai.asr.free_vram_bytes", return_value=1 * BYTES_PER_GB):
+            choice = choose_backend(self.cfg, "final")
+        self.assertEqual(choice.kind, "cpu")
+        self.assertIn("VRAM free", choice.reason)
+
+    def test_cpu_override_keeps_the_gpu_free_even_when_it_is_ready(self) -> None:
+        with patch("notesai.asr.free_vram_bytes", return_value=20 * BYTES_PER_GB):
+            choice = choose_backend(self.cfg, "final", force="cpu")
+        self.assertEqual(choice.kind, "cpu")
+        self.assertIn("--cpu", choice.reason)
+
+    def test_gpu_override_refuses_instead_of_falling_back(self) -> None:
+        with (
+            patch("notesai.asr.free_vram_bytes", return_value=1 * BYTES_PER_GB),
+            self.assertRaises(AsrError) as caught,
+        ):
+            choose_backend(self.cfg, "final", force="gpu")
+
+        self.assertIn("--gpu requested but", str(caught.exception))
+
+    def test_live_pass_never_uses_the_gpu(self) -> None:
+        with patch("notesai.asr.free_vram_bytes", return_value=20 * BYTES_PER_GB):
+            choice = choose_backend(self.cfg, "live")
+        self.assertEqual(choice.kind, "cpu")
+        self.assertEqual(choice.model, self.cfg.asr.live_model)
+
+
+class WhisperCliCommandTests(unittest.TestCase):
+    """The GPU path shells out, so its arguments are worth pinning down."""
+
+    def build(self, language: str) -> list[str]:
+        return whisper_cli_command(
+            "whisper-cli",
+            "/models/ggml.bin",
+            16,
+            "/tmp/out",
+            "/tmp/a.wav",
+            language,
+            2.4,
+            -1.0,
+            0.6,
+        )
+
+    def test_an_unset_language_still_asks_for_auto_detect(self) -> None:
+        command = self.build("")
+        language = command[command.index("-l") + 1]
+        self.assertEqual(language, "auto")
+
+    def test_a_forced_language_is_passed_through(self) -> None:
+        command = self.build("ro")
+        self.assertEqual(command[command.index("-l") + 1], "ro")
+
+    def test_output_is_a_json_file_next_to_the_out_base(self) -> None:
+        command = self.build("")
+        self.assertIn("-ojf", command)
+        self.assertEqual(command[command.index("-of") + 1], "/tmp/out")
+
+    def test_the_configured_hallucination_thresholds_reach_the_gpu(self) -> None:
+        # whisper.cpp has its own defaults; the CPU backend reads them from config.toml.
+        command = self.build("")
+        self.assertEqual(command[command.index("-et") + 1], "2.4")
+        self.assertEqual(command[command.index("-lpt") + 1], "-1.0")
+        self.assertEqual(command[command.index("-nth") + 1], "0.6")
+
+    def test_non_speech_tokens_are_suppressed_like_the_cpu_backend(self) -> None:
+        self.assertIn("-sns", self.build(""))
 
 
 if __name__ == "__main__":

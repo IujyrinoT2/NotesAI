@@ -1,0 +1,172 @@
+# NotesAI
+
+Local meeting notes: capture what a meeting actually said, on this machine, and write a
+timestamped transcript plus a JSONL sidecar that an LLM can summarize afterwards. No
+cloud transcription, no network calls during capture or refinement.
+
+Two channels are captured at once: the **monitor** of your output device (everyone else
+on the call) and your **microphone** (you). Live capture writes a rough transcript
+continuously; the expensive re-transcription and speaker attribution run later as a
+separate pass, so `notesai stop` returns in seconds.
+
+## Environment this is tuned for
+
+- Fedora 45, Wayland, PipeWire 1.6.11 / WirePlumber 0.5.19
+- AMD RX 7900 XTX (`gfx1100`) with ROCm 7.2.1 — the GPU path is whisper.cpp built with HIP
+- Python 3.15 in `.venv`, models on `/mnt/hashdedeul/notesai/models`
+- Logitech G733 headset: its monitor sink carries the meeting, its mic carries you
+
+## Install
+
+```sh
+make install                                  # dev deps + editable install into .venv
+ln -s "$PWD/.venv/bin/notesai" ~/.local/bin/notesai
+notesai doctor                                # capture targets, models, disk space
+```
+
+`notesai doctor` names the PipeWire sink/source it will record, which models it found,
+and refuses to guess. Empty `capture.sink` / `capture.source` in `config.toml` follow the
+ PipeWire defaults; `notesai start --sink ... --mic ...` overrides them for one session.
+
+## A meeting, start to finish
+
+```sh
+notesai start --title standup        # captures until you stop it
+notesai status                       # blocks captured, live turns, RSS
+notesai stop                         # saves the draft, returns immediately
+notesai refine --session standup --gpu
+notesai review --session standup     # unknown clusters and flagged turns
+notesai enroll unknown-2 Cris        # name a cluster from its own audio
+notesai rename unknown-6 Marta
+notesai speakers
+notesai purge --session standup --yes   # delete raw audio, keep the notes
+```
+
+Session ids are `YYYY-MM-DD_HHMM_<title>`. Every command that takes `--session` accepts a
+short slug (`--session standup`); an ambiguous slug prints the candidates instead of
+picking one. Capture interrupted by a crash or a killed process is picked up with
+`notesai resume`; `notesai cancel` throws the session away.
+
+Artifacts, all under `Notes/`:
+
+| File | What it is |
+| --- | --- |
+| `<session>.md` | front matter, measured statistics, verbatim transcript, review queue |
+| `<session>.jsonl` | one JSON turn per line: `t0 t1 ch spk conf lang sim wall flags text` |
+| `<session>.draft.md/.jsonl` | live rough transcript, kept until the refined pass lands |
+| `audio/<session>/` | raw captured audio per channel, until `notesai purge` |
+| `.state/<session>.json` | journal: capture timeline, backend decisions, dropped turns |
+| `voiceprints/voiceprints.sqlite3` | enrolled speakers and their cluster pool |
+
+## Backends, and what they cost
+
+| Stage | Model | Measured on this machine |
+| --- | --- | --- |
+| live capture | `ggml-large-v3-turbo.bin`, CPU | 2.54x realtime, ~2.5 GB RSS |
+| refined, CPU | `ggml-large-v3-q5_0.bin` | 0.87x realtime |
+| refined, GPU | `ggml-large-v3.bin` (fp16) via whisper.cpp HIP | 4 min 29 s wall, 1.46 GB peak RSS for a 24 min meeting |
+
+The refined pass only transcribes VAD-detected speech regions, not the whole recording:
+a 1440 s meeting with 783 s of speech costs 783 s of transcription, and silence is where
+Whisper hallucinates.
+
+`gpu_command = ""` means "whichever whisper.cpp binary is in PATH" (`whisper-cli`,
+`whisper`, `main`, `whisper-cpp`), so a ROCm build lights up on its own. The build
+recipe is in the `[asr]` block of `config.toml`. Guards:
+
+- `asr.gpu_min_free_vram_gb = 12.0` — the GPU pass claims the card only when that much
+  VRAM is genuinely free (`strata-host` routinely holds 22 of 25.75 GB on this box).
+- `--gpu` fails loudly with the reason (`--gpu requested but only 1.3 GB VRAM free, need
+  12.0 GB`) instead of quietly falling back to CPU. `--cpu` leaves the card alone.
+- `asr.min_free_ram_gb = 8.0` refuses to start or refine when RAM is short;
+  `--ignore-memory` overrides both.
+
+## Languages
+
+This team code-switches. A colleague mixes English and Romanian mid-sentence
+(`"Da, se trimite at some point și eu am făcut push-ul"`), and Romanian appears in whole
+meetings. So language is auto-detected per Whisper encoder window and every turn records
+what was decided:
+
+- `language_flag_below = 0.8` — a detection below that probability flags the turn
+  `lang-uncertain`. For a code-switched meeting this flag is common and usually correct:
+  59 of probe1's 62 flagged turns were short Romanian/English turns that genuinely mix
+  the two.
+- `language_min_share = 0.05` — the languages a session actually speaks, by seconds
+  (probe1: `ro` 415 s, `en` 366 s; `es` 2 s).
+- `language_retry_max_s = 5.0` — a region shorter than that which auto-detect answered in
+  a language the meeting never speaks is re-transcribed in each language it does speak
+  and the most confident result is kept, flagged `lang-forced`. This is what fixes the
+  measured failure where a 1.8 s mic clip came out as Spanish (`"Estándar de aquí es..."`)
+  for `"standard I guess"`. Set it to `0` to keep whatever auto-detect decided.
+
+Transcription is verbatim: a Romanian turn is never translated into English.
+
+## Speakers
+
+- The mic channel is yours by ownership, not by guesswork: `[channels.mic] owner = "you"`.
+  Only turns long enough and confident enough seed the voiceprint
+  (`OWNER_SEED_MIN_S`, `OWNER_SEED_MIN_CONF`), and a sample below `speakers.merge_floor`
+  is refused instead of averaging unrelated voices into one print.
+- The monitor channel is diarized with sherpa-onnx (pyannote segmentation + eres2net
+  embeddings) and matched against enrolled voiceprints at `speakers.match_threshold = 0.55`.
+  Unmatched speech becomes `unknown-<n>` clusters in the voiceprint pool for `review`.
+- `notesai enroll unknown-6 Cris` harvests that cluster's own audio into a named print
+  **and relabels every transcript that already used the old label**, draft or finalized.
+- Cross-channel echo is dropped by time plus text: a mic turn whose text matches a
+  monitor turn inside `echo.window_s` at `echo.text_similarity` or higher is headset
+  leakage, not you speaking. Surviving mic turns stay labelled `you`.
+- `notesai enroll --drop <label>` discards a cluster or a voiceprint;
+  `notesai enroll --clip name.wav Name` enrolls from a clip; `--replace` rebuilds a print
+  from scratch; `--mic-cluster <session>` re-harvests your print from one session's mic.
+
+## Turn flags, and what to do about them
+
+| Flag | Meaning |
+| --- | --- |
+| `low-confidence` | segment confidence below `hallucination.flag_below` |
+| `lang-uncertain` | auto-detected language below `asr.language_flag_below` |
+| `lang-forced` | language was chosen for a short region, not detected |
+| `voice-mismatch` | monitor turn did not match the speaker it was assigned |
+| `short-fragment` | under 1 s of speech: too short to identify anyone |
+
+`notesai review` lists unknown clusters with their seconds and every flagged turn, so
+naming speakers and spot-checking mistranscriptions is one command, not a grep.
+
+## Comparing passes
+
+```sh
+./scripts/bench-refine.sh probe1                 # both passes, timed, on saved audio
+./scripts/bench-refine.sh probe1 --compare       # re-score saved passes only
+./scripts/bench-refine.sh probe1 --save gpuretry # archive a refine you ran by hand
+./scripts/bench-refine.sh probe1 --restore gpu   # make a saved pass the live note
+make bench-refine SESSION=probe1
+```
+
+Passes are saved under `Notes/.probe/bench/<session>/` with wall time, peak RSS, turn
+count, mean confidence, language counts, flag counts, voiceprint similarity median, and
+transcript-word similarity against the baseline. It never signals a running GPU workload:
+a `--gpu` pass simply fails when the card is busy.
+
+## Checks
+
+```sh
+./check.sh          # ruff check, ruff format --diff, unittest, mypy --strict
+make check
+```
+
+100 tests, no network, no GPU needed: the tests cover the pipeline plumbing (region
+packing, echo and leakage rules, owner gating, voiceprint merge floor, backend selection,
+whisper output parsing, language retry) rather than model quality. `make bench` is a
+placeholder — DER scoring against a fixed corpus is not implemented yet.
+
+## Known limits
+
+- Speaker identity is earned, not automatic. A new colleague shows up as `unknown-<n>`
+  until you name them, and a print built from many sessions (`Cris`, 654 samples) can
+  over-match: a `voice-mismatch` flag on a named speaker means split the cluster.
+- Regions under ~2 s are unreliable for both language and speaker identity; they are the
+  main source of `lang-uncertain`, `short-fragment`, and any mistranscription you spot.
+- The live transcript is rough by design. Trust the refined pass, and re-run it after
+  naming speakers.
+- Raw audio is kept until you purge it, and a 60 minute meeting is worth GBs.

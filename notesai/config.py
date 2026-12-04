@@ -40,6 +40,8 @@ class AsrCfg:
     threads: int
     language: str
     language_flag_below: float
+    language_retry_max_s: float
+    language_min_share: float
     max_live_rss_gb: float
     min_free_ram_gb: float
 
@@ -208,6 +210,8 @@ def load_config(path: Path | None = None) -> Config:
             threads=_int(asr_raw, "threads", 8),
             language=_str(asr_raw, "language", ""),
             language_flag_below=_float(asr_raw, "language_flag_below", 0.8),
+            language_retry_max_s=_float(asr_raw, "language_retry_max_s", 5.0),
+            language_min_share=_float(asr_raw, "language_min_share", 0.05),
             max_live_rss_gb=_float(asr_raw, "max_live_rss_gb", 8.0),
             min_free_ram_gb=_float(asr_raw, "min_free_ram_gb", 8.0),
         ),
