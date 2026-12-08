@@ -1,5 +1,7 @@
 # NotesAI
 
+Made from meetings for meetings.
+
 Local meeting notes: capture what a meeting actually said, on this machine, and write a
 timestamped transcript plus a JSONL sidecar that an LLM can summarize afterwards. No
 cloud transcription, no network calls during capture or refinement.
