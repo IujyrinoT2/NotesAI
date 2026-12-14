@@ -157,6 +157,41 @@ class RelabelMarkdownTests(unittest.TestCase):
         self.assertEqual(relabel_markdown(self.path, "unknown-6", "Cris"), 0)
         self.assertEqual(self.path.stat().st_mtime_ns, before)
 
+    def test_spoken_names_are_left_alone(self) -> None:
+        self.path.write_text(
+            "---\n"
+            "speakers: [Cris, George, you]\n"
+            "---\n\n"
+            "## Transcript\n\n"
+            "[18:31:11] **you** (0.73): okay George can you go next\n"
+            "[18:40:00] **Cris** (0.80): Then we have George.\n"
+            "[18:40:04] **George** (0.69): Hello, I am also from Iasi.\n",
+            encoding="utf-8",
+        )
+        hits = relabel_markdown(self.path, "George", "Silviu")
+        text = self.path.read_text(encoding="utf-8")
+        self.assertEqual(hits, 2)
+        self.assertIn("speakers: [Cris, Silviu, you]", text)
+        self.assertIn("**Silviu** (0.69)", text)
+        self.assertIn("okay George can you go next", text)
+        self.assertIn("Then we have George.", text)
+
+    def test_flagged_review_lines_change_and_prose_does_not(self) -> None:
+        self.path.write_text(
+            "## Review queue\n\n"
+            "- 2 flagged turns (see markers in the transcript):\n"
+            "  - 18:31:23 unknown-6: voice-mismatch\n"
+            "  - 18:31:52 Cris: voice-mismatch\n\n"
+            "[18:31:23] **unknown-6** (0.77): the unknown-6 cluster is mine\n",
+            encoding="utf-8",
+        )
+        hits = relabel_markdown(self.path, "unknown-6", "George")
+        text = self.path.read_text(encoding="utf-8")
+        self.assertEqual(hits, 2)
+        self.assertIn("  - 18:31:23 George: voice-mismatch", text)
+        self.assertIn("**George** (0.77)", text)
+        self.assertIn("the unknown-6 cluster is mine", text)
+
 
 if __name__ == "__main__":
     unittest.main()

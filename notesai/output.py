@@ -171,18 +171,47 @@ def append_markdown_turn(path: Path, turn: Turn) -> None:
         handle.write(line)
 
 
-def relabel_markdown(path: Path, old: str, new: str) -> int:
-    """Rename one speaker everywhere a written transcript mentions them.
+_BOLD_LABEL = re.compile(r"\*\*[^*]+\*\*")
+_CODE_SPAN = re.compile(r"`[^`]+`")
+_FLAGGED_TURN = re.compile(r"^(\s+- \d{2}:\d{2}:\d{2} )(\S+):")
 
-    Labels live in the front-matter speaker list, inline as `**name**`, and in the
-    review queue. `unknown-6` must not reach into `unknown-60`, so the match has to
-    stop at a word edge on both sides.
+
+def relabel_markdown(path: Path, old: str, new: str) -> int:
+    """Rename one speaker wherever a transcript *labels* a speaker.
+
+    Labels are the front-matter speaker list, inline `**name**` spans, review-queue
+    code spans and `clock speaker: flags` lines. Spoken text is never rewritten - a
+    turn that says somebody's name is that name being said, not a label for them.
+    `unknown-6` must not reach into `unknown-60`, so each match stops at a word edge.
     """
     if old == new or not path.exists():
         return 0
-    text = path.read_text(encoding="utf-8")
-    pattern = re.compile(rf"(?<![\w-]){re.escape(old)}(?![\w-])")
-    updated, hits = pattern.subn(lambda _match: new, text)
+    word = re.compile(rf"(?<![\w-]){re.escape(old)}(?![\w-])")
+    hits = 0
+
+    def relabel(cell: str) -> str:
+        nonlocal hits
+        updated, count = word.subn(new, cell)
+        hits += count
+        return updated
+
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    front_matter = -1
+    if lines and lines[0].strip() == "---":
+        front_matter = next(
+            (index for index in range(1, len(lines)) if lines[index].strip() == "---"), -1
+        )
+    for index, line in enumerate(lines):
+        if index <= front_matter:
+            if line.startswith("speakers:"):
+                lines[index] = relabel(line)
+            continue
+        line = _CODE_SPAN.sub(lambda match: relabel(match.group(0)), line)
+        line = _BOLD_LABEL.sub(lambda match: relabel(match.group(0)), line)
+        flagged = _FLAGGED_TURN.match(line)
+        if flagged is not None:
+            line = flagged.group(1) + relabel(flagged.group(2)) + line[flagged.end(2) :]
+        lines[index] = line
     if hits:
-        path.write_text(updated, encoding="utf-8")
+        path.write_text("".join(lines), encoding="utf-8")
     return hits
