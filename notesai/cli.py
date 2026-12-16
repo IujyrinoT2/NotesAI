@@ -19,9 +19,11 @@ from .audio import CaptureError, Targets, discover_targets, read_clip
 from .config import Config, config_path, load_config
 from .diar import DiarizerError, embed_clip
 from .output import (
+    Turn,
     read_jsonl,
     relabel_markdown,
     render_draft_header,
+    render_live_turn,
     render_review_section,
     write_jsonl,
 )
@@ -87,6 +89,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="start even when the machine looks short on free RAM",
     )
+    start.add_argument(
+        "--no-live",
+        action="store_true",
+        help="keep only the periodic progress line, instead of printing each live turn",
+    )
 
     sub.add_parser("status", help="show capture status")
     sub.add_parser("stop", help="stop capture and keep the draft transcript")
@@ -110,6 +117,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     resume = sub.add_parser("resume", help="resume the interrupted session")
     resume.add_argument("--session", default=None, help="session id (default: active session)")
+    resume.add_argument(
+        "--no-live",
+        action="store_true",
+        help="keep only the periodic progress line, instead of printing each live turn",
+    )
 
     review = sub.add_parser("review", help="show unknown clusters and flagged turns")
     review.add_argument("--session", default=None, help="session id (default: latest)")
@@ -192,6 +204,73 @@ def resolve_session(cfg: Config, session_id: str | None) -> tuple[SessionPaths, 
     return None
 
 
+LIVE_HEARTBEAT_S = 15.0
+
+
+class LiveTurnView:
+    """Prints each live turn the moment it is written to the draft transcript."""
+
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self.printed = 0
+        self.last_at = time.monotonic()
+
+    def __call__(self, turn: Turn, index: int) -> None:
+        if not self.enabled:
+            return
+        self.printed += 1
+        self.last_at = time.monotonic()
+        print(render_live_turn(turn, index), flush=True)
+
+
+def _heartbeat_line(view: LiveTurnView, turns: int, elapsed: float, quiet: float) -> str | None:
+    """The progress line, or None when a turn line already proved capture is alive."""
+    if view.enabled and time.monotonic() - view.last_at < LIVE_HEARTBEAT_S:
+        return None
+    if not view.enabled:
+        return f"... {turns} turns, {elapsed:.0f} s captured"
+    return f"... {turns} turns, {elapsed:.0f} s captured, {quiet:.0f} s with no new speech"
+
+
+def _capture_until_stop(
+    paths: SessionPaths,
+    journal: Journal,
+    runner: LiveRunner,
+    view: LiveTurnView,
+) -> StopFlag:
+    """Run the live pass until `notesai stop`, Ctrl+C or a capture failure ends it."""
+    flag = StopFlag()
+    signal.signal(signal.SIGINT, flag.request)
+    signal.signal(signal.SIGTERM, flag.request)
+    started = time.monotonic()
+    view.last_at = started
+    last_report = started
+    announced = False
+
+    def stop_when_done() -> bool:
+        nonlocal last_report, announced
+        if flag.requested:
+            if not announced:
+                announced = True
+                print(f"stopping ({flag.reason}); finishing the block in progress", flush=True)
+            return True
+        marker = paths.journal.with_suffix(".stop")
+        if marker.exists():
+            flag.mark(marker)
+            print("stop requested; finishing the block in progress", flush=True)
+            return True
+        now = time.monotonic()
+        if now - last_report >= LIVE_HEARTBEAT_S:
+            last_report = now
+            line = _heartbeat_line(view, journal.turns, now - started, now - view.last_at)
+            if line is not None:
+                print(line, flush=True)
+        return False
+
+    runner.run(stop_when_done)
+    return flag
+
+
 def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     active = find_active_session(cfg.paths.notes)
     if active is not None:
@@ -244,8 +323,9 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     _seed_draft(cfg, paths, journal)
 
     store = open_store(cfg)
+    view = LiveTurnView(not args.no_live)
     try:
-        runner = LiveRunner(cfg, paths, journal, targets, store)
+        runner = LiveRunner(cfg, paths, journal, targets, store, on_turn=view)
     except Exception as exc:
         print(f"live pipeline failed to start: {exc}")
         journal.status = STATUS_STOPPED
@@ -256,32 +336,12 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
     print(f"session: {session_id}")
     print(f"capture: {targets.describe()}")
     print(f"live model: {runner.choice.model} ({runner.choice.reason})")
-    print("stop with: notesai stop")
+    if view.enabled:
+        print("live turns below; stop with: notesai stop or Ctrl+C")
+    else:
+        print("stop with: notesai stop")
 
-    flag = StopFlag()
-    signal.signal(signal.SIGINT, flag.request)
-    signal.signal(signal.SIGTERM, flag.request)
-    started = time.monotonic()
-    last_report = started
-    poll = 15.0
-
-    def stop_when_done() -> bool:
-        nonlocal last_report
-        if flag.requested:
-            return True
-        marker = paths.journal.with_suffix(".stop")
-        if marker.exists():
-            flag.mark(marker)
-            return True
-        if time.monotonic() - last_report >= poll:
-            last_report = time.monotonic()
-            print(
-                f"... {journal.turns} turns, {time.monotonic() - started:.0f} s captured",
-                flush=True,
-            )
-        return False
-
-    runner.run(stop_when_done)
+    _capture_until_stop(paths, journal, runner, view)
     journal.pid = None
     journal.save(paths.journal)
     store.close()
@@ -446,7 +506,7 @@ def cmd_refine(
     return 0
 
 
-def cmd_resume(cfg: Config, session_id: str | None) -> int:
+def cmd_resume(cfg: Config, session_id: str | None, no_live: bool = False) -> int:
     resolved = resolve_session(cfg, session_id)
     if resolved is None:
         return 1
@@ -469,29 +529,25 @@ def cmd_resume(cfg: Config, session_id: str | None) -> int:
     if orphans:
         killed = terminate_pids(orphans)
         print(f"stopped {killed} stale capture process(es) from the interrupted run")
-    return _run_live(cfg, paths, journal, targets)
+    return _run_live(cfg, paths, journal, targets, no_live)
 
 
-def _run_live(cfg: Config, paths: SessionPaths, journal: Journal, targets: Targets) -> int:
+def _run_live(
+    cfg: Config,
+    paths: SessionPaths,
+    journal: Journal,
+    targets: Targets,
+    no_live: bool,
+) -> int:
     store = open_store(cfg)
+    view = LiveTurnView(not no_live)
     try:
-        runner = LiveRunner(cfg, paths, journal, targets, store)
+        runner = LiveRunner(cfg, paths, journal, targets, store, on_turn=view)
     except DiarizerError as exc:
         print(f"live pipeline failed to start: {exc}")
         store.close()
         return 1
-    flag = StopFlag()
-    signal.signal(signal.SIGINT, flag.request)
-    signal.signal(signal.SIGTERM, flag.request)
-
-    def stop_when_done() -> bool:
-        marker = paths.journal.with_suffix(".stop")
-        if marker.exists():
-            flag.mark(marker)
-            return True
-        return flag.requested
-
-    runner.run(stop_when_done)
+    flag = _capture_until_stop(paths, journal, runner, view)
     store.close()
     reason = flag.reason or "stop requested"
     journal.add_log(f"capture ended: {reason}")
@@ -758,7 +814,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "cancel":
         return cmd_stop(cfg, cancelled=True)
     if args.command == "resume":
-        return cmd_resume(cfg, args.session)
+        return cmd_resume(cfg, args.session, args.no_live)
     if args.command == "review":
         return cmd_review(cfg, args.session)
     if args.command == "enroll":

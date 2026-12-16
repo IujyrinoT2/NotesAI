@@ -112,12 +112,14 @@ class LiveRunner:
         journal: Journal,
         targets: Targets,
         store: VoiceprintStore,
+        on_turn: Callable[[Turn, int], None] | None = None,
     ) -> None:
         self.cfg = cfg
         self.paths = paths
         self.journal = journal
         self.targets = targets
         self.store = store
+        self.on_turn = on_turn
         self.rate = cfg.capture.rate
         self.manager = CaptureManager(paths.audio_dir, targets, self.rate)
         self.backend, self.choice = make_backend(cfg, "live")
@@ -289,6 +291,8 @@ class LiveRunner:
         append_turn(self.paths.draft_jsonl, turn)
         append_markdown_turn(self.paths.draft_md, turn)
         self.journal.bump_turns()
+        if self.on_turn is not None:
+            self.on_turn(turn, self.journal.turns)
         if name == "mic":
             self.mic_turns.append(turn)
             cutoff = turn.t0 - MIC_MEMORY_S

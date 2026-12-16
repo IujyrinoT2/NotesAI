@@ -171,6 +171,30 @@ def append_markdown_turn(path: Path, turn: Turn) -> None:
         handle.write(line)
 
 
+def _live_text(text: str) -> str:
+    """Collapse a turn to one console line, whatever whitespace the model emitted."""
+    return " ".join(text.split())
+
+
+def _live_marker(turn: Turn) -> str:
+    marker = f" [{','.join(turn.flags)}]" if turn.flags else ""
+    return f"({turn.confidence:.2f}){marker}"
+
+
+def render_live_turn(turn: Turn, index: int) -> str:
+    """One live turn as a console line: index, clock, channel, speaker, confidence, text.
+
+    The mic channel is not named on the line: `[channels.mic] owner` already says whose
+    microphone it is, so `you (0.88)` is the whole fact. Text is kept on a single line so
+    a live transcript scrolls as turns instead of wrapping into paragraphs.
+    """
+    channel = "" if turn.channel == "mic" else f"{turn.channel} "
+    return (
+        f"turn {index}  {turn.clock()}  {channel}{turn.speaker} "
+        f'{_live_marker(turn)}  "{_live_text(turn.text)}"'
+    )
+
+
 _BOLD_LABEL = re.compile(r"\*\*[^*]+\*\*")
 _CODE_SPAN = re.compile(r"`[^`]+`")
 _FLAGGED_TURN = re.compile(r"^(\s+- \d{2}:\d{2}:\d{2} )(\S+):")

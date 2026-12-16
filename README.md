@@ -33,7 +33,7 @@ and refuses to guess. Empty `capture.sink` / `capture.source` in `config.toml` f
 ## A meeting, start to finish
 
 ```sh
-notesai start --title standup        # captures until you stop it
+notesai start --title standup        # streams live turns until you stop it
 notesai status                       # blocks captured, live turns, RSS
 notesai stop                         # saves the draft, returns immediately
 notesai refine --session standup --gpu
@@ -59,6 +59,25 @@ Artifacts, all under `Notes/`:
 | `audio/<session>/` | raw captured audio per channel, until `notesai purge` |
 | `.state/<session>.json` | journal: capture timeline, backend decisions, dropped turns |
 | `voiceprints/voiceprints.sqlite3` | enrolled speakers and their cluster pool |
+
+## Live output
+
+`notesai start` and `notesai resume` print every live turn as soon as it is written to the draft:
+
+```
+turn 13  14:22:03  monitor unknown-2 (0.61)  "Yeah so the deploy went out around four"
+turn 14  14:22:09  you (0.88)  "I saw it, tests are green"
+turn 15  14:22:19  monitor unknown-2 (0.34) [low-confidence,lang-uncertain]  "..."
+```
+
+- The index is the journal's turn count, so it matches `notesai status` and continues across `notesai resume`.
+- The mic channel is not named on the line: `[channels.mic] owner` already says whose microphone it is.
+- Monitor turns dropped as echo are never printed; they stay in the journal log instead.
+- During dead air the progress line says so — `... 14 turns, 412 s captured, 15 s with no new
+  speech` — while a stream of turns is its own proof that capture is alive.
+- `Ctrl+C` ends capture the same way `notesai stop` does, and `--no-live` prints only the
+  progress line.
+- The console never changes what is written to `<session>.draft.md` / `.jsonl`.
 
 ## Backends, and what they cost
 
@@ -157,9 +176,9 @@ a `--gpu` pass simply fails when the card is busy.
 make check
 ```
 
-100 tests, no network, no GPU needed: the tests cover the pipeline plumbing (region
+113 tests, no network, no GPU needed: the tests cover the pipeline plumbing (region
 packing, echo and leakage rules, owner gating, voiceprint merge floor, backend selection,
-whisper output parsing, language retry) rather than model quality. `make bench` is a
+whisper output parsing, language retry, live console lines) rather than model quality.
 placeholder — DER scoring against a fixed corpus is not implemented yet.
 
 ## Known limits
