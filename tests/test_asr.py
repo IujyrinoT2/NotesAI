@@ -1,5 +1,6 @@
 """Tests for whisper output parsing and time-unit handling."""
 
+# pyright: reportPrivateUsage=false
 import math
 import os
 import sys
@@ -10,12 +11,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 from notesai.asr import (
+    _FORM_BOUNDARY,
     BYTES_PER_GB,
     AsrError,
+    _multipart_form,
     capture_stderr,
     choose_backend,
     detect_language_from_log,
     fill_language_probability,
+    make_backend,
     parse_vram_report,
     parse_whisper_json,
     read_log_tail,
@@ -58,6 +62,23 @@ class ParseWhisperJsonTests(unittest.TestCase):
         segment = parse_whisper_json(payload)[0]
         self.assertAlmostEqual(segment.t0, 1.0, places=6)
         self.assertEqual(segment.t1, 4.0)
+
+    def test_server_verbose_json_keeps_segment_times(self) -> None:
+        # The shape whisper-server's /inference returns for response_format=verbose_json.
+        payload = (
+            '{"task": "transcribe", "language": "english", "duration": 15.0,'
+            '"detected_language": "english", "detected_language_probability": 0.9956,'
+            '"language_probabilities": {"en": 0.9956},'
+            '"segments": [{"id": 0, "text": " page that you found out yesterday.",'
+            '"start": 0.0, "end": 7.0, "avg_logprob": -0.15, "no_speech_prob": 1e-11},'
+            '{"id": 1, "text": " Data on query invalidate.", "start": 7.0, "end": 10.5,'
+            '"avg_logprob": -0.2, "no_speech_prob": 0.0}]}'
+        )
+        segments = parse_whisper_json(payload, 15.0)
+        self.assertEqual([(s.t0, s.t1) for s in segments], [(0.0, 7.0), (7.0, 10.5)])
+        self.assertEqual(segments[0].language, "en")
+        self.assertEqual(segments[0].language_probability, 0.9956)
+        self.assertEqual(segments[0].confidence, round(math.exp(-0.15), 4))
 
     def test_segments_array_is_accepted(self) -> None:
         payload = '{"segments": [{"start_ts": 0.0, "end_ts": 2.0, "text": "ok"}]}'
@@ -268,11 +289,58 @@ class ChooseBackendTests(unittest.TestCase):
 
         self.assertIn("--gpu requested but", str(caught.exception))
 
-    def test_live_pass_never_uses_the_gpu(self) -> None:
-        with patch("notesai.asr.free_vram_bytes", return_value=20 * BYTES_PER_GB):
+    def test_the_gpu_server_is_the_live_default(self) -> None:
+        with (
+            patch("notesai.asr.find_whisper_server", return_value="/usr/bin/whisper-server"),
+            patch("notesai.asr.free_vram_bytes", return_value=20 * BYTES_PER_GB),
+        ):
+            choice = choose_backend(self.cfg, "live")
+        self.assertEqual(choice.kind, "server")
+        self.assertEqual(choice.model, self.cfg.asr.gpu_live_model)
+
+    def test_live_falls_back_to_cpu_when_the_card_is_busy(self) -> None:
+        with (
+            patch("notesai.asr.find_whisper_server", return_value="/usr/bin/whisper-server"),
+            patch("notesai.asr.free_vram_bytes", return_value=1 * BYTES_PER_GB),
+        ):
             choice = choose_backend(self.cfg, "live")
         self.assertEqual(choice.kind, "cpu")
         self.assertEqual(choice.model, self.cfg.asr.live_model)
+        self.assertIn("VRAM free", choice.reason)
+
+    def test_live_cpu_override_never_reads_the_card(self) -> None:
+        with (
+            patch("notesai.asr.find_whisper_server", return_value="/usr/bin/whisper-server"),
+            patch("notesai.asr.free_vram_bytes"),
+        ):
+            choice = choose_backend(self.cfg, "live", force="cpu")
+        self.assertEqual(choice.kind, "cpu")
+        self.assertIn("--cpu", choice.reason)
+
+    def test_live_gpu_override_refuses_when_no_server_is_installed(self) -> None:
+        with (
+            patch("notesai.asr.find_whisper_server", return_value=None),
+            patch("notesai.asr.free_vram_bytes", return_value=20 * BYTES_PER_GB),
+            self.assertRaises(AsrError) as caught,
+        ):
+            choose_backend(self.cfg, "live", force="gpu")
+
+        self.assertIn("--gpu requested but", str(caught.exception))
+
+    def test_a_server_that_will_not_boot_falls_back_to_cpu(self) -> None:
+        with (
+            patch("notesai.asr.find_whisper_server", return_value="/usr/bin/whisper-server"),
+            patch("notesai.asr.free_vram_bytes", return_value=20 * BYTES_PER_GB),
+            patch(
+                "notesai.asr.WhisperServerLive",
+                side_effect=AsrError("server exited during boot"),
+            ) as server,
+        ):
+            _, choice = make_backend(self.cfg, "live")
+        self.assertTrue(server.called)
+        self.assertEqual(choice.kind, "cpu")
+        self.assertEqual(choice.model, self.cfg.asr.live_model)
+        self.assertIn("server boot failed", choice.reason)
 
 
 class WhisperCliCommandTests(unittest.TestCase):
@@ -314,6 +382,38 @@ class WhisperCliCommandTests(unittest.TestCase):
 
     def test_non_speech_tokens_are_suppressed_like_the_cpu_backend(self) -> None:
         self.assertIn("-sns", self.build(""))
+
+
+class ServerFormTests(unittest.TestCase):
+    """The inference body must match what server.cpp compares verbatim."""
+
+    def body(self) -> bytes:
+        with tempfile.NamedTemporaryFile(suffix=".wav") as handle:
+            handle.write(b"RIFFjunk")
+            handle.flush()
+            return _multipart_form(
+                handle.name, {"response_format": "verbose_json", "language": "auto"}
+            )
+
+    def parts(self, body: bytes) -> dict[str, str]:
+        marker = b"--" + _FORM_BOUNDARY.encode()
+        found: dict[str, str] = {}
+        for part in body.split(marker)[1:-1]:
+            name = part.split(b'name="', 1)[1].split(b'"', 1)[0].decode()
+            found[name] = part.split(b"\r\n\r\n", 1)[1][:-2].decode()
+        return found
+
+    def test_field_values_carry_no_trailing_crlf(self) -> None:
+        fields = self.parts(self.body())
+        self.assertEqual(fields["response_format"], "verbose_json")
+        self.assertEqual(fields["language"], "auto")
+
+    def test_body_ends_with_the_closing_boundary(self) -> None:
+        body = self.body()
+        closing = ("--" + _FORM_BOUNDARY + "--\r\n").encode()
+        self.assertTrue(body.endswith(closing))
+        self.assertIn(b'filename="block.wav"', body)
+        self.assertIn(b"RIFFjunk", body)
 
 
 if __name__ == "__main__":

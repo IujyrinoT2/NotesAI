@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .asr import Segment, TranscriptBackend, make_backend
+from .asr import Segment, TranscriptBackend, WhisperServerLive, make_backend
 from .audio import (
     CaptureHandle,
     CaptureManager,
@@ -113,6 +113,7 @@ class LiveRunner:
         targets: Targets,
         store: VoiceprintStore,
         on_turn: Callable[[Turn, int], None] | None = None,
+        backend_intent: str = "",
     ) -> None:
         self.cfg = cfg
         self.paths = paths
@@ -122,7 +123,14 @@ class LiveRunner:
         self.on_turn = on_turn
         self.rate = cfg.capture.rate
         self.manager = CaptureManager(paths.audio_dir, targets, self.rate)
-        self.backend, self.choice = make_backend(cfg, "live")
+        self.backend, self.choice = make_backend(cfg, "live", backend_intent or None)
+        if isinstance(self.backend, WhisperServerLive):
+            self.journal.daemon_pid = self.backend.process.pid
+            self.journal.add_log(
+                f"live daemon: whisper-server pid {self.backend.process.pid} "
+                f"port {self.backend.port} model {self.choice.model}"
+            )
+            self.journal.save(paths.journal)
         self.embedder = SpeakerEmbedder(cfg)
         self.cutter = BlockCutter(
             cfg,
@@ -142,6 +150,12 @@ class LiveRunner:
         self._last_rss_warn = 0.0
         self._rss_warned = False
         self.silence: dict[str, float] = dict.fromkeys(CHANNELS, 0.0)
+
+    def close(self) -> None:
+        """Stop the live whisper-server daemon; the CPU path has nothing to stop."""
+        close = getattr(self.backend, "close", None)
+        if callable(close):
+            close()
 
     def _start_chunk(self, gap_seconds: float) -> CaptureHandle:
         handle = self.manager.start_chunk(self.manager.next_chunk_index())
@@ -433,13 +447,19 @@ def finalize(
     store: VoiceprintStore,
     backend_force: str | None = None,
 ) -> FinalReport:
-    """Re-transcribe and re-attribute the whole session with the final model."""
+    """Re-transcribe and re-attribute the whole session with the final model.
+
+    An explicit `backend_force` (--gpu / --cpu on the command line) wins;
+    otherwise the session's own `backend_intent`, set at `notesai start`,
+    decides whether the card is claimed.
+    """
     mic, monitor = load_channels(paths.audio_dir)
     rate = cfg.capture.rate
     reconcile_chunks(journal, paths.audio_dir, rate)
     clock = WallClock(journal, rate)
     diarizer = SherpaDiarizer(cfg)
-    backend, choice = make_backend(cfg, "final", backend_force)
+    effective_force = backend_force or (journal.backend_intent or None)
+    backend, choice = make_backend(cfg, "final", effective_force)
 
     diar_segments = diarizer.diarize(monitor, rate)
     cluster_labels = _cluster_labels(cfg, diarizer, store, monitor, diar_segments)

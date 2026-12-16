@@ -74,6 +74,25 @@ def find_capture_pids(marker: str) -> list[int]:
     return found
 
 
+def find_daemon_pids(binary: str = "whisper-server") -> list[int]:
+    """Pids of live whisper-server daemons, so `notesai status` can name them."""
+    found: list[int] = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if binary in cmdline.replace("\0", " "):
+            found.append(int(entry.name))
+    return found
+
+
 def terminate_pids(pids: list[int], grace_s: float = 3.0) -> int:
     """SIGTERM each pid, then SIGKILL whatever ignores it. Returns how many were handled."""
     signalled: list[int] = []

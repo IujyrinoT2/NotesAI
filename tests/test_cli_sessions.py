@@ -3,6 +3,7 @@
 # pyright: reportPrivateUsage=false
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -74,6 +75,36 @@ class SessionLookupTests(unittest.TestCase):
     def test_slug_helper_keeps_underscores_in_titles(self) -> None:
         self.assertEqual(_session_slug("2026-11-04_0249_probe1"), "probe1")
         self.assertEqual(_session_slug("2026-11-04_0249_standup_meeting"), "standup_meeting")
+
+    def test_backend_intent_survives_a_journal_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            journal = Journal(
+                session_id="2026-11-05_1200_intent",
+                title="intent",
+                created_at="2026-11-05T12:00:00+02:00",
+                status="stopped",
+                sink="sink.monitor",
+                source="source",
+                live_model="ggml-large-v3-turbo.bin",
+                final_model="ggml-large-v3-q5_0.bin",
+                language="",
+                turns=0,
+                chunks=[],
+                log=[],
+                backend_intent="cpu",
+                daemon_pid=4242,
+            )
+            path = SessionPaths(Path(folder), journal.session_id).journal
+            journal.save(path)
+            self.assertEqual(Journal.load(path).backend_intent, "cpu")
+            self.assertEqual(Journal.load(path).daemon_pid, 4242)
+            old = json.loads(path.read_text(encoding="utf-8"))
+            old.pop("daemon_pid")
+            old.pop("backend_intent")
+            path.write_text(json.dumps(old), encoding="utf-8")
+            legacy = Journal.load(path)
+            self.assertIsNone(legacy.daemon_pid)
+            self.assertEqual(legacy.backend_intent, "")
 
 
 if __name__ == "__main__":

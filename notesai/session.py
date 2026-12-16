@@ -142,6 +142,8 @@ class Journal:
     chunks: list[ChunkRecord]
     log: list[str]
     pid: int | None = None
+    backend_intent: str = ""
+    daemon_pid: int | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -158,6 +160,8 @@ class Journal:
             "chunks": [chunk.to_dict() for chunk in self.chunks],
             "log": self.log,
             "pid": self.pid,
+            "backend_intent": self.backend_intent,
+            "daemon_pid": self.daemon_pid,
         }
 
     def save(self, path: Path) -> None:
@@ -189,6 +193,8 @@ class Journal:
             chunks=chunks,
             log=log_entries,
             pid=_field_optional_int(data, "pid"),
+            backend_intent=str(data.get("backend_intent", "")),
+            daemon_pid=_field_optional_int(data, "daemon_pid"),
         )
 
     def add_log(self, message: str) -> None:

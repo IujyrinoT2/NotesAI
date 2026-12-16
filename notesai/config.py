@@ -36,6 +36,8 @@ class AsrCfg:
     final_model: str
     gpu_final_model: str
     gpu_min_free_vram_gb: float
+    gpu_live_model: str
+    gpu_live_min_free_vram_gb: float
     gpu_command: str
     threads: int
     language: str
@@ -206,6 +208,8 @@ def load_config(path: Path | None = None) -> Config:
             final_model=_str(asr_raw, "final_model", "ggml-large-v3-q5_0.bin"),
             gpu_final_model=_str(asr_raw, "gpu_final_model", ""),
             gpu_min_free_vram_gb=_float(asr_raw, "gpu_min_free_vram_gb", 4.0),
+            gpu_live_model=_str(asr_raw, "gpu_live_model", "ggml-large-v3-turbo-q5_0.bin"),
+            gpu_live_min_free_vram_gb=_float(asr_raw, "gpu_live_min_free_vram_gb", 4.0),
             gpu_command=_str(asr_raw, "gpu_command", ""),
             threads=_int(asr_raw, "threads", 8),
             language=_str(asr_raw, "language", ""),

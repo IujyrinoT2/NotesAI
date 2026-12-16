@@ -14,7 +14,13 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .asr import GPU_COMMANDS, find_gpu_command
+from .asr import (
+    BYTES_PER_GB,
+    GPU_COMMANDS,
+    find_gpu_command,
+    find_whisper_server,
+    free_vram_bytes,
+)
 from .audio import CaptureError, Targets, discover_targets, read_clip
 from .config import Config, config_path, load_config
 from .diar import DiarizerError, embed_clip
@@ -42,6 +48,7 @@ from .speakers import VoiceprintStore
 from .sysinfo import (
     available_ram_gb,
     find_capture_pids,
+    find_daemon_pids,
     process_is_alive,
     process_rss_mb_of,
     terminate_pids,
@@ -94,7 +101,15 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="keep only the periodic progress line, instead of printing each live turn",
     )
-
+    start_backend = start.add_mutually_exclusive_group()
+    start_backend.add_argument(
+        "--gpu",
+        action="store_true",
+        help="require the GPU for this session's refined pass, failing if it is not free",
+    )
+    start_backend.add_argument(
+        "--cpu", action="store_true", help="keep this session's refined pass off the GPU"
+    )
     sub.add_parser("status", help="show capture status")
     sub.add_parser("stop", help="stop capture and keep the draft transcript")
     refine = sub.add_parser("refine", help="run the refined pass on a saved session")
@@ -121,6 +136,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-live",
         action="store_true",
         help="keep only the periodic progress line, instead of printing each live turn",
+    )
+    resume_backend = resume.add_mutually_exclusive_group()
+    resume_backend.add_argument(
+        "--gpu",
+        action="store_true",
+        help="require the GPU for this session's refined pass, failing if it is not free",
+    )
+    resume_backend.add_argument(
+        "--cpu", action="store_true", help="keep this session's refined pass off the GPU"
     )
 
     review = sub.add_parser("review", help="show unknown clusters and flagged turns")
@@ -271,7 +295,7 @@ def _capture_until_stop(
     return flag
 
 
-def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
+def cmd_start(cfg: Config, args: argparse.Namespace, backend_intent: str = "") -> int:
     active = find_active_session(cfg.paths.notes)
     if active is not None:
         print(f"a session is already active: {active.session_id}")
@@ -315,6 +339,7 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
         language=cfg.asr.language,
         turns=0,
         chunks=[],
+        backend_intent=backend_intent,
         log=[],
     )
     journal.add_log("session started")
@@ -335,13 +360,15 @@ def cmd_start(cfg: Config, args: argparse.Namespace) -> int:
 
     print(f"session: {session_id}")
     print(f"capture: {targets.describe()}")
-    print(f"live model: {runner.choice.model} ({runner.choice.reason})")
+    print(f"live backend: {runner.choice.kind}/{runner.choice.model} ({runner.choice.reason})")
+    journal.live_model = runner.choice.model
     if view.enabled:
         print("live turns below; stop with: notesai stop or Ctrl+C")
     else:
         print("stop with: notesai stop")
 
     _capture_until_stop(paths, journal, runner, view)
+    runner.close()
     journal.pid = None
     journal.save(paths.journal)
     store.close()
@@ -399,6 +426,16 @@ def cmd_status(cfg: Config) -> int:
     free_ram = available_ram_gb()
     if free_ram is not None:
         print(f"  ram available now: {free_ram:.1f} GB")
+    intent = active.backend_intent or "auto (GPU when the card is free)"
+    print(f"  backend intent: {intent}  live backend: {active.live_model}")
+    if active.daemon_pid is not None:
+        if process_is_alive(active.daemon_pid, marker="whisper-server"):
+            print(
+                f"  live daemon pid {active.daemon_pid}: running, "
+                f"rss {process_rss_mb_of(active.daemon_pid):.1f} MB"
+            )
+        else:
+            print(f"  live daemon pid {active.daemon_pid}: not running")
     marker = cfg.state_dir / f"{active.session_id}.stop"
     print(f"  stop marker: {'present' if marker.exists() else 'absent'} ({marker})")
     return 0
@@ -467,6 +504,8 @@ def cmd_refine(
     if resolved is None:
         return 1
     paths, journal = resolved
+    # No explicit --gpu/--cpu: the session's own intent from `notesai start` decides.
+    effective_force = backend_force or (journal.backend_intent or None)
     if process_is_alive(journal.pid):
         print(f"{journal.session_id} is still capturing (pid {journal.pid}); run `notesai stop`")
         return 1
@@ -485,7 +524,7 @@ def cmd_refine(
         return 1
     store = open_store(cfg)
     try:
-        report = finalize(cfg, paths, journal, store, backend_force)
+        report = finalize(cfg, paths, journal, store, effective_force)
     except Exception as exc:
         print(f"refined pass failed: {exc}")
         store.close()
@@ -506,7 +545,9 @@ def cmd_refine(
     return 0
 
 
-def cmd_resume(cfg: Config, session_id: str | None, no_live: bool = False) -> int:
+def cmd_resume(
+    cfg: Config, session_id: str | None, no_live: bool = False, backend_intent: str = ""
+) -> int:
     resolved = resolve_session(cfg, session_id)
     if resolved is None:
         return 1
@@ -529,7 +570,7 @@ def cmd_resume(cfg: Config, session_id: str | None, no_live: bool = False) -> in
     if orphans:
         killed = terminate_pids(orphans)
         print(f"stopped {killed} stale capture process(es) from the interrupted run")
-    return _run_live(cfg, paths, journal, targets, no_live)
+    return _run_live(cfg, paths, journal, targets, no_live, backend_intent)
 
 
 def _run_live(
@@ -538,16 +579,20 @@ def _run_live(
     journal: Journal,
     targets: Targets,
     no_live: bool,
+    backend_intent: str = "",
 ) -> int:
     store = open_store(cfg)
     view = LiveTurnView(not no_live)
     try:
-        runner = LiveRunner(cfg, paths, journal, targets, store, on_turn=view)
+        runner = LiveRunner(
+            cfg, paths, journal, targets, store, on_turn=view, backend_intent=backend_intent
+        )
     except DiarizerError as exc:
         print(f"live pipeline failed to start: {exc}")
         store.close()
         return 1
     flag = _capture_until_stop(paths, journal, runner, view)
+    runner.close()
     store.close()
     reason = flag.reason or "stop requested"
     journal.add_log(f"capture ended: {reason}")
@@ -781,6 +826,32 @@ def cmd_doctor(cfg: Config) -> int:
         print(f"gpu whisper command: {resolved_gpu} present")
     else:
         print("gpu whisper command: none of " + ", ".join(GPU_COMMANDS) + " installed (CPU path)")
+    for daemon_pid in find_daemon_pids():
+        print(
+            f"gpu live daemon pid {daemon_pid}: running, rss {process_rss_mb_of(daemon_pid):.1f} MB"
+        )
+    server = find_whisper_server(cfg.asr.gpu_command)
+    if server is not None:
+        print(f"gpu live daemon: {server} present")
+    else:
+        print("gpu live daemon: whisper-server not installed (live path stays CPU)")
+    live_model_path = cfg.model(cfg.asr.gpu_live_model)
+    print(f"model {'ok  ' if live_model_path.exists() else 'MISSING'} {live_model_path}")
+    vram = free_vram_bytes()
+    if vram is None:
+        print("gpu vram: free VRAM unknown (rocm-smi missing)")
+    else:
+        free_gb = vram / BYTES_PER_GB
+        live_ok = "ok  " if free_gb >= cfg.asr.gpu_live_min_free_vram_gb else "LOW "
+        final_ok = "ok  " if free_gb >= cfg.asr.gpu_min_free_vram_gb else "LOW "
+        print(
+            f"gpu vram {live_ok}{free_gb:.1f} GB free "
+            f"(live model needs {cfg.asr.gpu_live_min_free_vram_gb:.1f} GB)"
+        )
+        print(
+            f"gpu vram {final_ok}{free_gb:.1f} GB free "
+            f"(refined model needs {cfg.asr.gpu_min_free_vram_gb:.1f} GB)"
+        )
     return 0
 
 
@@ -799,7 +870,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load(args.config)
     cfg.ensure_dirs()
     if args.command == "start":
-        return cmd_start(cfg, args)
+        return cmd_start(cfg, args, "gpu" if args.gpu else "cpu" if args.cpu else "")
     if args.command == "status":
         return cmd_status(cfg)
     if args.command == "stop":
@@ -814,7 +885,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "cancel":
         return cmd_stop(cfg, cancelled=True)
     if args.command == "resume":
-        return cmd_resume(cfg, args.session, args.no_live)
+        return cmd_resume(
+            cfg,
+            args.session,
+            args.no_live,
+            "gpu" if args.gpu else "cpu" if args.cpu else "",
+        )
     if args.command == "review":
         return cmd_review(cfg, args.session)
     if args.command == "enroll":

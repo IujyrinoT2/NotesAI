@@ -26,13 +26,18 @@ region_pad_s = 0.25
 # Measured on this machine (16 threads, CPU, AVX2):
 #   turbo fp16   2.54x realtime
 #   large-v3 q5_0 0.87x realtime
-#   large-v3 fp16 0.43x realtime  -> only used when the GPU is free
+#   large-v3 fp16 0.43x realtime  -> the refined pass's GPU model, GPU is the default
 live_model = "ggml-large-v3-turbo.bin"
 final_model = "ggml-large-v3-q5_0.bin"
 gpu_final_model = "ggml-large-v3.bin"
 # large-v3 fp16 needs ~10 GB. strata-host routinely holds ~22 GB of this card's
 # 25.75 GB, so the refined pass only claims the GPU when that workload is stopped.
+# The live pass runs a persistent whisper-server daemon with the model resident for
+# the whole meeting; its quantized live model claims ~2 GB, so it can light up
+# without stopping strata-host.
 gpu_min_free_vram_gb = 12.0
+gpu_live_model = "ggml-large-v3-turbo-q5_0.bin"
+gpu_live_min_free_vram_gb = 4.0
 # Command for the GPU path. Empty means "whichever whisper.cpp command is in PATH"
 # (whisper-cli, whisper, main, whisper-cpp), so a ROCm build lights up on its own.
 # A ROCm build needs hipcc plus rocblas-devel and hipblas-devel; whisper.cpp v1.9.6

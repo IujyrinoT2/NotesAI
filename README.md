@@ -36,7 +36,7 @@ and refuses to guess. Empty `capture.sink` / `capture.source` in `config.toml` f
 notesai start --title standup        # streams live turns until you stop it
 notesai status                       # blocks captured, live turns, RSS
 notesai stop                         # saves the draft, returns immediately
-notesai refine --session standup --gpu
+notesai refine --session standup     # GPU by default; --cpu keeps the card free
 notesai review --session standup     # unknown clusters and flagged turns
 notesai enroll unknown-2 Cris        # name a cluster from its own audio
 notesai rename unknown-6 Marta
@@ -83,7 +83,8 @@ turn 15  14:22:19  monitor unknown-2 (0.34) [low-confidence,lang-uncertain]  "..
 
 | Stage | Model | Measured on this machine |
 | --- | --- | --- |
-| live capture | `ggml-large-v3-turbo.bin`, CPU | 2.54x realtime, ~2.5 GB RSS |
+| live, GPU default | `ggml-large-v3-turbo-q5_0.bin` via persistent `whisper-server` (HIP) | model resident; each block costs decode only |
+| live, CPU fallback | `ggml-large-v3-turbo.bin` | 2.54x realtime, ~2.5 GB RSS |
 | refined, CPU | `ggml-large-v3-q5_0.bin` | 0.87x realtime |
 | refined, GPU | `ggml-large-v3.bin` (fp16) via whisper.cpp HIP | 4 min 29 s wall, 1.46 GB peak RSS for a 24 min meeting |
 
@@ -95,10 +96,18 @@ Whisper hallucinates.
 `whisper`, `main`, `whisper-cpp`), so a ROCm build lights up on its own. The build
 recipe is in the `[asr]` block of `config.toml`. Guards:
 
-- `asr.gpu_min_free_vram_gb = 12.0` — the GPU pass claims the card only when that much
-  VRAM is genuinely free (`strata-host` routinely holds 22 of 25.75 GB on this box).
-- `--gpu` fails loudly with the reason (`--gpu requested but only 1.3 GB VRAM free, need
-  12.0 GB`) instead of quietly falling back to CPU. `--cpu` leaves the card alone.
+- Both passes prefer the GPU. Live runs through a persistent `whisper-server` daemon
+  (model loaded once, so a 12–30 s block costs decode only); a daemon that cannot boot
+  falls back to the CPU live path rather than losing the meeting.
+- `asr.gpu_live_min_free_vram_gb = 4.0` — gates the live model
+  (`asr.gpu_live_model = "ggml-large-v3-turbo-q5_0.bin"`);
+  `asr.gpu_min_free_vram_gb = 12.0` gates the refined model. A pass claims the card
+  only when that much VRAM is genuinely free (`strata-host` routinely holds 22 of
+  25.75 GB on this box), and prints the measured reason when it falls back.
+- `--gpu` on any command fails loudly with the reason (`--gpu requested but only
+  1.3 GB VRAM free, need 12.0 GB`) instead of quietly falling back. `--cpu` leaves
+  the card alone. `notesai start --cpu` stores that intent in the session journal
+  and `notesai refine` honors it until a flag on the refine itself overrides it.
 - `asr.min_free_ram_gb = 8.0` refuses to start or refine when RAM is short;
   `--ignore-memory` overrides both.
 
@@ -164,6 +173,18 @@ naming speakers and spot-checking mistranscriptions is one command, not a grep.
 make bench-refine SESSION=probe1
 ```
 
+```sh
+./scripts/test-live-gpu.py                            # 60 s of the latest session, live stack
+./scripts/test-live-gpu.py --session probe1 --backend cpu
+./scripts/test-live-gpu.py --model ggml-large-v3-turbo.bin --wav-out /tmp/clip.wav
+```
+
+`test-live-gpu.py` replays saved meeting audio through the backend `notesai start`
+would pick, block by block, and prints per-block latency as x-realtime — that is the
+number that says whether a live GPU model is fast enough. The daemon it starts is
+yours to watch: `notesai status` and `notesai doctor` name the whisper-server pid and
+its RSS, and `LiveRunner.close()` stops it when the capture ends, so it never outlives a meeting.
+
 Passes are saved under `Notes/.probe/bench/<session>/` with wall time, peak RSS, turn
 count, mean confidence, language counts, flag counts, voiceprint similarity median, and
 transcript-word similarity against the baseline. It never signals a running GPU workload:
@@ -176,7 +197,7 @@ a `--gpu` pass simply fails when the card is busy.
 make check
 ```
 
-113 tests, no network, no GPU needed: the tests cover the pipeline plumbing (region
+121 tests, no network, no GPU needed: the tests cover the pipeline plumbing (region
 packing, echo and leakage rules, owner gating, voiceprint merge floor, backend selection,
 whisper output parsing, language retry, live console lines) rather than model quality.
 placeholder — DER scoring against a fixed corpus is not implemented yet.

@@ -7,9 +7,12 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 import wave
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, replace
@@ -129,39 +132,54 @@ def find_gpu_command(configured: str) -> str | None:
     return None
 
 
-def gpu_refusal_reason(cfg: Config, executable: str | None, available: int | None) -> str:
-    """Why the refined pass cannot use the GPU right now."""
+def gpu_refusal_reason(
+    cfg: Config,
+    executable: str | None,
+    available: int | None,
+    needed_gb: float,
+    executable_name: str = "whisper-cli",
+) -> str:
+    """Why the GPU path cannot run right now, for a given model size."""
     if executable is None:
-        names = ", ".join(GPU_COMMANDS)
-        return f"no ROCm whisper.cpp command installed (tried: {names})"
+        names = (
+            ", ".join(SERVER_EXECUTABLES)
+            if executable_name == "whisper-server"
+            else ", ".join(GPU_COMMANDS)
+        )
+        return f"no ROCm {executable_name} installed (tried: {names})"
     if available is None:
         return "free VRAM could not be read (is rocm-smi installed?)"
-    return (
-        f"only {available / BYTES_PER_GB:.1f} GB VRAM free, "
-        f"need {cfg.asr.gpu_min_free_vram_gb:.1f} GB"
-    )
+    return f"only {available / BYTES_PER_GB:.1f} GB VRAM free, need {needed_gb:.1f} GB"
 
 
 def choose_backend(cfg: Config, stage: str, force: str | None = None) -> BackendChoice:
     """Pick a backend for 'live' or 'final'.
 
-    The GPU path only runs when a ROCm whisper.cpp command is installed and
-    enough VRAM is free, because this box usually has other GPU work resident.
+    The GPU is the default for both passes: the live pass through a persistent
+    whisper-server daemon, the refined pass through a whisper-cli subprocess.
+    Each stage claims the card only when its command is installed and enough
+    VRAM is free for the model that pass runs, because this box usually has
+    other GPU work resident. `force="cpu"` never touches the card;
+    `force="gpu"` refuses loudly instead of falling back.
     """
     cpu_model = cfg.asr.live_model if stage == "live" else cfg.asr.final_model
     if stage == "final":
         executable = find_gpu_command(cfg.asr.gpu_command)
         available = free_vram_bytes()
-        needed = int(cfg.asr.gpu_min_free_vram_gb * BYTES_PER_GB)
+        needed_gb = cfg.asr.gpu_min_free_vram_gb
+        needed = int(needed_gb * BYTES_PER_GB)
         if executable is None or available is None or available < needed or force == "cpu":
             if force == "gpu":
                 raise AsrError(
-                    f"--gpu requested but {gpu_refusal_reason(cfg, executable, available)}"
+                    f"--gpu requested but "
+                    f"{gpu_refusal_reason(cfg, executable, available, needed_gb)}"
                 )
             if force == "cpu":
                 reason = "--cpu requested: the GPU stays free for other work"
             else:
-                reason = f"GPU path skipped: {gpu_refusal_reason(cfg, executable, available)}"
+                reason = (
+                    f"GPU path skipped: {gpu_refusal_reason(cfg, executable, available, needed_gb)}"
+                )
             return BackendChoice(
                 kind="cpu", model=cpu_model, reason=reason, threads=cfg.asr.threads
             )
@@ -172,12 +190,33 @@ def choose_backend(cfg: Config, stage: str, force: str | None = None) -> Backend
             threads=cfg.asr.threads,
         )
 
-    return BackendChoice(
-        kind="cpu",
-        model=cpu_model,
-        reason="live pass stays on CPU so the GPU stays free for other work",
-        threads=cfg.asr.threads,
-    )
+    executable = find_whisper_server(cfg.asr.gpu_command)
+    if force == "cpu":
+        reason = "--cpu requested: the GPU stays free for other work"
+    else:
+        available = free_vram_bytes()
+        needed_gb = cfg.asr.gpu_live_min_free_vram_gb
+        if (
+            executable is not None
+            and available is not None
+            and available >= int(needed_gb * BYTES_PER_GB)
+        ):
+            return BackendChoice(
+                kind="server",
+                model=cfg.asr.gpu_live_model,
+                reason=(
+                    f"{executable} present, {available / BYTES_PER_GB:.1f} GB VRAM free; "
+                    "GPU is the default live path for lower latency"
+                ),
+                threads=cfg.asr.threads,
+            )
+        refusal = gpu_refusal_reason(
+            cfg, executable, available, needed_gb, executable_name="whisper-server"
+        )
+        if force == "gpu":
+            raise AsrError(f"--gpu requested but {refusal}")
+        reason = f"live GPU skipped: {refusal}"
+    return BackendChoice(kind="cpu", model=cpu_model, reason=reason, threads=cfg.asr.threads)
 
 
 def make_backend(
@@ -186,6 +225,16 @@ def make_backend(
     choice = choose_backend(cfg, stage, force)
     if choice.kind == "hip-cli":
         return HipWhisperCli(cfg, choice), choice
+    if choice.kind == "server":
+        try:
+            return WhisperServerLive(cfg, choice), choice
+        except AsrError as exc:
+            # A daemon that will not boot must never cost the meeting: the live
+            # pass falls back to the proven CPU path and says why.
+            fallback = replace(
+                choice, kind="cpu", model=cfg.asr.live_model, reason=f"server boot failed: {exc}"
+            )
+            return CpuWhisper(cfg, fallback), fallback
     return CpuWhisper(cfg, choice), choice
 
 
@@ -429,6 +478,215 @@ class HipWhisperCli:
         return f"hip/{self.choice.model}"
 
 
+SERVER_EXECUTABLES = ("whisper-server",)
+# whisper.cpp moved its endpoint from /infer to /inference; both are probed at
+# boot so either build works, and the choice is recorded in backend_info.
+SERVER_INFER_PATHS = ("/inference", "/infer")
+SERVER_BOOT_TIMEOUT_S = 180.0
+SERVER_INFER_TIMEOUT_S = 30 * 60.0
+
+
+def find_whisper_server(configured: str = "") -> str | None:
+    """Locate the whisper.cpp server binary that can hold the live GPU model.
+
+    `asr.gpu_command` may name a custom whisper.cpp build; when it does, the
+    command itself and its basename are tried before the distro default.
+    """
+    candidates = (
+        (configured, Path(configured).name, *SERVER_EXECUTABLES)
+        if configured
+        else SERVER_EXECUTABLES
+    )
+    for name in candidates:
+        found = shutil.which(name)
+        if found is not None:
+            return found
+    return None
+
+
+class WhisperServerLive:
+    """One persistent whisper-server daemon carrying the live GPU model.
+
+    The model is loaded once at boot, so each 12-30 s block costs decode only;
+    HipWhisperCli's per-call model reload would stall the live pass. On any
+    boot failure `make_backend` falls back to the CPU path: a daemon that
+    cannot start must never cost the meeting.
+    """
+
+    def __init__(self, cfg: Config, choice: BackendChoice) -> None:
+        executable = find_whisper_server(cfg.asr.gpu_command)
+        if executable is None:
+            raise AsrError(
+                "no whisper.cpp server command in PATH (tried: "
+                + ", ".join(SERVER_EXECUTABLES)
+                + ")"
+            )
+        model_path = cfg.model(choice.model)
+        if not model_path.exists():
+            raise AsrError(f"model not found: {model_path}")
+        self.cfg = cfg
+        self.choice = choice
+        self.executable = executable
+        self.port = _free_loopback_port()
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.inference_path = SERVER_INFER_PATHS[0]
+        command = [
+            executable,
+            "-m",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "-t",
+            str(choice.threads),
+            # The server defaults to English; silence here would be decoded as
+            # English. A forced session language rides per request instead.
+            "-l",
+            "auto",
+            "-et",
+            str(cfg.hallucination.entropy_thold),
+            "-lpt",
+            str(cfg.hallucination.logprob_thold),
+            "-nth",
+            str(cfg.hallucination.no_speech_thold),
+            "-sns",
+        ]
+        try:
+            self.process = subprocess.Popen(
+                command,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            raise AsrError(f"could not spawn {executable}: {exc}") from exc
+        deadline = time.monotonic() + SERVER_BOOT_TIMEOUT_S
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise AsrError(f"{executable} exited during boot (code {self.process.returncode})")
+            if self._healthy():
+                self.inference_path = self._probe_inference_path()
+                return
+            time.sleep(0.5)
+        self.close()
+        raise AsrError(f"{executable} did not answer /health within {SERVER_BOOT_TIMEOUT_S:.0f} s")
+
+    def close(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+    def _healthy(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.base_url}/health", timeout=2) as response:
+                return bool(response.status == 200)
+        except (OSError, urllib.error.URLError):
+            return False
+
+    def _probe_inference_path(self) -> str:
+        """Pick the endpoint this whisper.cpp build serves.
+
+        server.cpp registers OPTIONS on its inference path only, so an OPTIONS
+        probe distinguishes /inference (current builds) from /infer (older ones)
+        without sending audio.
+        """
+        for candidate in SERVER_INFER_PATHS:
+            request = urllib.request.Request(f"{self.base_url}{candidate}", method="OPTIONS")
+            try:
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    if response.status == 200:
+                        return candidate
+            except (OSError, urllib.error.URLError):
+                continue
+        return SERVER_INFER_PATHS[0]
+
+    def backend_info(self) -> str:
+        return f"server/{self.choice.model} at {self.inference_path}"
+
+    def transcribe(
+        self,
+        samples: np.ndarray,
+        sample_rate: int,
+        abort: Callable[[], bool] | None = None,
+        language: str | None = None,
+    ) -> list[Segment]:
+        if samples.size == 0:
+            return []
+        # The daemon cannot be interrupted mid-request, so the abort is only
+        # honored before the block is handed over.
+        if abort is not None and abort():
+            return []
+        wav_path = _write_temp_wav(samples, sample_rate)
+        fields: dict[str, str] = {"response_format": "verbose_json"}
+        if language is not None:
+            fields["language"] = language
+        request = urllib.request.Request(
+            f"{self.base_url}{self.inference_path}",
+            data=_multipart_form(wav_path, fields),
+            headers={"Content-Type": f"multipart/form-data; boundary={_FORM_BOUNDARY}"},
+        )
+        try:
+            try:
+                with urllib.request.urlopen(request, timeout=SERVER_INFER_TIMEOUT_S) as response:
+                    payload = response.read().decode("utf-8", errors="replace")
+            except (OSError, urllib.error.URLError) as exc:
+                raise AsrError(
+                    f"whisper-server {self.base_url}{self.inference_path} failed: {exc}"
+                ) from exc
+        finally:
+            Path(wav_path).unlink(missing_ok=True)
+        return parse_whisper_json(payload, samples.size / sample_rate)
+
+
+_FORM_BOUNDARY = "notesai-form-boundary"
+
+
+def _free_loopback_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
+def _multipart_form(wav_path: str, fields: dict[str, str]) -> bytes:
+    """Encode the inference request the way the server's httplib parses it.
+
+    `response_format` and `language` ride as form fields, the audio as the
+    `file` part; server.cpp reads them with has_file/get_file_value.
+    """
+    boundary = _FORM_BOUNDARY.encode()
+    parts: list[bytes] = []
+    for name, value in fields.items():
+        parts.append(
+            b"--"
+            + boundary
+            + b'\r\nContent-Disposition: form-data; name="'
+            + name.encode()
+            + b'"\r\n\r\n'
+            + value.encode()
+            + b"\r\n"
+        )
+    with open(wav_path, "rb") as handle:
+        audio = handle.read()
+    parts.append(
+        b"--"
+        + boundary
+        + b'\r\nContent-Disposition: form-data; name="file"; filename="block.wav"\r\n'
+        + b"Content-Type: application/octet-stream\r\n\r\n"
+        + audio
+        + b"\r\n"
+    )
+    parts.append(b"--" + boundary + b"--\r\n")
+    # Every part already ends with its own CRLF: joining with another one would
+    # leave field values with a trailing CRLF, and the server compares those
+    # values verbatim (response_format="verbose_json\r\n" silently becomes json).
+    return b"".join(parts)
+
+
 def cfg_language(value: str) -> str:
     return value if value else "auto"
 
@@ -493,6 +751,14 @@ def _read_whisper_output(out_base: str, completed: subprocess.CompletedProcess[s
     )
 
 
+def _first_number(entry: dict[str, object], *keys: str) -> float | None:
+    for key in keys:
+        value = _number(entry.get(key))
+        if value is not None:
+            return value
+    return None
+
+
 def _row_confidence(entry: dict[str, object]) -> float | None:
     """Confidence for one segment, from whichever field this Whisper build reports.
 
@@ -551,6 +817,15 @@ def parse_whisper_json(payload: str, duration_s: float | None = None) -> list[Se
     if isinstance(result, dict):
         language = str(result.get("language", ""))
         prob = _number(result.get("language probability"))
+    elif "detected_language_probability" in document:
+        # whisper-server verbose_json: the language sits at the top level, as a full
+        # name ("english"); `language_probabilities` carries the code instead.
+        prob = _number(document.get("detected_language_probability"))
+        codes = document.get("language_probabilities")
+        if isinstance(codes, dict) and codes:
+            language = str(max(codes, key=lambda code: _number(codes[code]) or 0.0))
+        else:
+            language = str(document.get("detected_language", document.get("language", "")))
 
     rows = document.get("transcription")
     if not isinstance(rows, list):
@@ -585,12 +860,11 @@ def parse_whisper_json(payload: str, duration_s: float | None = None) -> list[Se
                 )
             )
             continue
-        start = _number(entry.get("timestamp0"))
-        if start is None:
-            start = _number(entry.get("start_ts"))
-        end = _number(entry.get("timestamp1"))
-        if end is None:
-            end = _number(entry.get("end_ts"))
+        # timestamp0/1: Python bindings; start_ts/end_ts: older CLI; start/end:
+        # whisper-server verbose_json (seconds). Without the last pair every server
+        # segment parsed as 0-0 s and the live pass dropped it as too short.
+        start = _first_number(entry, "timestamp0", "start_ts", "start")
+        end = _first_number(entry, "timestamp1", "end_ts", "end")
         reported.append(start or 0.0)
         reported.append(end or 0.0)
         parsed.append((False, start or 0.0, end or 0.0, text, confidence, no_speech))
